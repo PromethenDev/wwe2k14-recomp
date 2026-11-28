@@ -8,11 +8,11 @@
 #include "game_search.h"
 
 #include <algorithm>
+#include <cctype>
 #include <cstdio>
 #include <chrono>
 #include <fstream>
 #include <map>
-#include <set>
 #include <set>
 #include <string>
 #include <utility>
@@ -126,8 +126,18 @@ fs::path FindWWE15DiscImage(const fs::path& selected) {
   return {};
 }
 
+std::vector<std::string> WWE15RecipeFilmNames(const std::set<std::string>& options) {
+  std::vector<std::string> out;
+  for (const std::string& o : options)  // same rule as the pipeline's titantron= reader (wwe15_pipeline.cpp)
+    if (o.rfind("titantron=", 0) == 0 && o.size() > 10 && o.size() < 24 &&
+        std::all_of(o.begin() + 10, o.end(), [](char c) { return std::isalnum(static_cast<unsigned char>(c)) || c == '_'; }))
+      out.push_back(o.substr(10));
+  return out;
+}
+
 bool ExtractWWE15DiscFiles(const fs::path& iso, const fs::path& dest, const std::vector<uint32_t>& model_ids,
-                           const ProgressFn& progress, const CancelFlag* cancel, std::string* error) {
+                           const ProgressFn& progress, const CancelFlag* cancel, std::string* error,
+                           const std::vector<std::string>& film_names) {
   auto fail = [&](std::string message) {
     if (error) *error = std::move(message);
     return false;
@@ -167,12 +177,23 @@ bool ExtractWWE15DiscFiles(const fs::path& iso, const fs::path& dest, const std:
           if (const XdvdfsEntry* entry = DiscChild(trons->children, name, false))
             plan.emplace_back(entry, fs::path("movies") / "titantron" / name);
         }
-    // team films (data/wwe2k15-ports.tsv titantron=tag_NNNN), small: all of them
-    if (const XdvdfsEntry* movies = DiscChild(reader.root_entries(), "movies", true))
-      if (const XdvdfsEntry* trons = DiscChild(movies->children, "titantron", true))
-        for (const auto& entry : trons->children)
-          if (!entry.directory && internal::LowerAscii(entry.name).rfind("tag_", 0) == 0)
-            plan.emplace_back(&entry, fs::path("movies") / "titantron" / internal::PathFromUtf8(entry.name));
+    // team films (data/wwe2k15-ports.tsv titantron=tag_NNNN), small: all of them; plus any other film a recipe names
+    // (titantron=ent_0398: Rowan and Harper show Bray Wyatt's film, GitHub #155) unless it is already in the plan
+    {
+      std::set<std::string> named;
+      for (const std::string& n : film_names) named.insert(internal::LowerAscii(n + "_0_0.bk2"));
+      std::set<std::string> planned;
+      for (const auto& item : plan) planned.insert(internal::LowerAscii(item.second.generic_string()));
+      if (const XdvdfsEntry* movies = DiscChild(reader.root_entries(), "movies", true))
+        if (const XdvdfsEntry* trons = DiscChild(movies->children, "titantron", true))
+          for (const auto& entry : trons->children) {
+            if (entry.directory) continue;
+            const std::string lower = internal::LowerAscii(entry.name);
+            const fs::path to = fs::path("movies") / "titantron" / internal::PathFromUtf8(entry.name);
+            if ((lower.rfind("tag_", 0) == 0 || named.count(lower)) && !planned.count(internal::LowerAscii(to.generic_string())))
+              plan.emplace_back(&entry, to);
+          }
+    }
     // The wrestlers' own entrance themes (RunWWE15ImportMusic): events in Game_Sound_E_S.pck, songs in Game_Sound_M.pck.
     if (const XdvdfsEntry* sound = DiscChild(reader.root_entries(), "sound", true))
       for (const char* name : {"Game_Sound_E_S.pck", "Game_Sound_M.pck"})
@@ -297,16 +318,41 @@ WWE15ImportScan ScanWWE15Import(const Paths& launcher_paths, const fs::path& sel
   return scan;
 }
 
+// Where the import stages its work (the system temp folder, else beside the launcher).
+fs::path WWE15ImportTemp(const Paths& launcher_paths) {
+  std::error_code ec;
+  fs::path temp = fs::temp_directory_path(ec);
+  if (ec) temp = launcher_paths.exe_dir / "w15tmp";
+  return temp;
+}
+
+Result CheckWWE15ImportRoom(const Paths& launcher_paths, const WWE15ImportScan& scan, size_t wrestlers,
+                            const WWE15ImportOptions& options) {
+  // Windows stops at 260 characters and imports nest deep (same guard as the WWE '13 imports).
+  if (internal::PathToUtf8(launcher_paths.exe_dir).size() > 125)
+    return Result::Fail("This game folder's location is too long for Windows. Move the folder closer to the top of the drive, for example C:\\Games, and try again. Nothing has been changed.");
+  // staging: about 0.6 GiB of rewritten add-on and game files plus ~60 MiB per wrestler (largest 2K15 model 32 MiB);
+  // the optional 2K15 look stage adds about 480 MB, so require 512 MiB more when it is on.
+  const uint64_t looks_need = options.existing_wrestler_looks ? 512 * kMib : 0;
+  // own themes: the rebuilt entrance music pack (up to ~400 MiB) and, from a disc image, the two 2K15 sound files (~700 MiB)
+  const uint64_t music_need = options.audio ? (scan.disc_image.empty() ? 512 : 1280) * kMib : 0;
+  std::string error;
+  if (!EnoughSpace(WWE15ImportTemp(launcher_paths), 1024 * kMib + wrestlers * 80 * kMib + looks_need + music_need, &error))
+    return Result::Fail(error);
+  return Result::Ok();
+}
+
 Result RunWWE15Import(const Paths& launcher_paths, const fs::path& game_folder, const WWE15ImportScan& scan,
                       const std::vector<uint32_t>& selected_source_ids, const ProgressFn& progress, CancelFlag& cancel,
                       WWE15ImportSummary* summary, const WWE15ImportOptions& options) {
   if (summary) *summary = {};
-  // Windows stops at 260 characters and imports nest deep (same guard as the WWE '13 imports).
-  if (internal::PathToUtf8(launcher_paths.exe_dir).size() > 125)
-    return Result::Fail("This game folder's location is too long for Windows. Move the folder closer to the top of the drive, for example C:\\Games, and try again. Nothing has been changed.");
-  if (HasWWE15Import(launcher_paths)) return Result::Fail("Undo the WWE 2K15 import before importing WWE 2K15 wrestlers again.");
+  {
+    const Result room = CheckWWE15ImportRoom(launcher_paths, scan, selected_source_ids.size(), options);
+    if (!room.ok) return room;
+  }
+  if (HasWWE15Import(launcher_paths)) return Result::Fail("Remove the WWE 2K15 wrestlers first (Mods > Import wrestlers), then import them again.");
   if (HasWWE13ArenaImport(launcher_paths))
-    return Result::Fail("Undo the imported WWE '13 arenas first: they changed some of the same game files. Import them again afterwards.");
+    return Result::Fail("Remove the WWE '13 arenas first (Mods > Arenas): they changed some of the same game files. Import them again afterwards.");
   if (!scan.error.empty()) return Result::Fail(scan.error);
   if (scan.pac_folder.empty() && scan.disc_image.empty()) return Result::Fail("Choose the folder with your WWE 2K15 files first.");
   if (selected_source_ids.empty()) return Result::Fail("Choose at least one WWE 2K15 wrestler to import.");
@@ -321,14 +367,7 @@ Result RunWWE15Import(const Paths& launcher_paths, const fs::path& game_folder, 
     if (want.count(w.source_id) && !w.available) return Result::Fail(w.name + ": " + w.missing_reason + ".");
 
   std::error_code ec;
-  fs::path temp = fs::temp_directory_path(ec);
-  if (ec) temp = launcher_paths.exe_dir / "w15tmp";
-  // staging: about 0.6 GiB of rewritten add-on and game files plus ~60 MiB per wrestler (largest 2K15 model 32 MiB);
-  // the optional 2K15 look stage adds about 480 MB, so require 512 MiB more when it is on.
-  const uint64_t looks_need = options.existing_wrestler_looks ? 512 * kMib : 0;
-  // own themes: the rebuilt entrance music pack (up to ~400 MiB) and, from a disc image, the two 2K15 sound files (~700 MiB)
-  const uint64_t music_need = options.audio ? (scan.disc_image.empty() ? 512 : 1280) * kMib : 0;
-  if (!EnoughSpace(temp, 1024 * kMib + chosen.size() * 80 * kMib + looks_need + music_need, &error)) return Result::Fail(error);
+  const fs::path temp = WWE15ImportTemp(launcher_paths);
   const fs::path work = temp / ("w15-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
   struct Cleanup { fs::path p; ~Cleanup() { std::error_code e; fs::remove_all(p, e); } } cleanup{work};
 
@@ -338,7 +377,10 @@ Result RunWWE15Import(const Paths& launcher_paths, const fs::path& game_folder, 
     std::vector<uint32_t> models(want.begin(), want.end());
     if (options.existing_wrestler_looks)
       models.insert(models.end(), WWE15ExistingLookIds().begin(), WWE15ExistingLookIds().end());
-    if (!ExtractWWE15DiscFiles(scan.disc_image, work / "disc", models, progress, &cancel, &error)) return Result::Fail(error);
+    std::vector<std::string> films;
+    for (const auto& r : chosen)
+      for (const std::string& n : WWE15RecipeFilmNames(r.options)) films.push_back(n);
+    if (!ExtractWWE15DiscFiles(scan.disc_image, work / "disc", models, progress, &cancel, &error, films)) return Result::Fail(error);
     wwe15_root = work / "disc";
   }
 
@@ -450,6 +492,20 @@ bool ReadWWE15ImportRecord(const Paths& launcher_paths, WWE15ImportRecord* recor
   return true;
 }
 
+std::vector<std::string> DropRetiredWWE15Ids(const std::vector<WWE15ImportPort>& recipes, std::vector<uint32_t>* ids) {
+  std::set<uint32_t> known;
+  for (const WWE15ImportPort& p : recipes) known.insert(p.source_id);
+  std::vector<std::string> notes;
+  std::vector<uint32_t> kept;
+  for (const uint32_t id : *ids) {
+    if (known.count(id)) { kept.push_back(id); continue; }
+    const std::string name = "WWE 2K15 wrestler " + std::to_string(id);
+    notes.push_back(name + ": no longer imported, because his WWE 2K14 slot belongs to a WWE 2K14 wrestler");
+  }
+  *ids = std::move(kept);
+  return notes;
+}
+
 bool WWE15ImportOutdated(const Paths& launcher_paths) {
   if (!HasWWE15Import(launcher_paths)) return false;
   WWE15ImportRecord record;
@@ -468,6 +524,9 @@ Result RefreshWWE15Import(const Paths& launcher_paths, const fs::path& game_fold
     if (!ReadWWE15ImportRecipes(launcher_paths.exe_dir / "data" / "wwe2k15-ports.tsv", &recipes, &error)) return Result::Fail(error);
     std::map<uint32_t, uint32_t> source_of;
     for (const WWE15ImportPort& p : recipes) source_of[p.target_id] = p.source_id;
+    // slots older recipes used (#151): Seth Rollins '15 was in 159, Titus '15 in 373, Darren Young '15 in 375
+    for (const auto& [old_target, source] : std::map<uint32_t, uint32_t>{{159, 369}, {373, 371}, {375, 370}})
+      source_of.emplace(old_target, source);
     const auto ids_in = [](const fs::path& file) {
       std::set<uint32_t> ids;
       std::ifstream in(file, std::ios::binary);
@@ -482,26 +541,52 @@ Result RefreshWWE15Import(const Paths& launcher_paths, const fs::path& game_fold
       if (it != source_of.end() && !from13.count(target)) record.source_ids.push_back(it->second);
     }
     if (record.source_ids.empty())
-      return Result::Fail("The launcher could not tell which WWE 2K15 wrestlers are imported. Undo the WWE 2K15 import and import "
+      return Result::Fail("The launcher could not tell which WWE 2K15 wrestlers are imported. Remove the WWE 2K15 wrestlers and import "
                           "them again. Nothing has been changed.");
+  }
+  std::vector<std::string> retired;
+  {
+    std::vector<WWE15ImportPort> recipes;
+    std::string error;
+    if (!ReadWWE15ImportRecipes(launcher_paths.exe_dir / "data" / "wwe2k15-ports.tsv", &recipes, &error)) return Result::Fail(error);
+    retired = DropRetiredWWE15Ids(recipes, &record.source_ids);
+    if (record.source_ids.empty())
+      return Result::Fail("None of the imported WWE 2K15 wrestlers can be imported any more. Remove them on the WWE 2K15 card (Mods > Import wrestlers). Nothing has been changed.");
   }
   if (progress) progress(0, 1, "Checking your WWE 2K15 files…");
   const WWE15ImportScan scan = ScanWWE15Import(launcher_paths, record.source, progress, &cancel);
   if (!scan.error.empty() || (scan.disc_image.empty() && scan.pac_folder.empty()))
     return Result::Fail("WWE 2K15 was not found" + (record.source.empty() ? std::string(" on this PC") : " at " + internal::PathToUtf8(record.source)) +
-                        ". Undo the WWE 2K15 import and import again from where WWE 2K15 is now. Nothing has been changed.");
+                        ". Remove the WWE 2K15 wrestlers and import again from where WWE 2K15 is now. Nothing has been changed.");
   for (const WWE15ImportWrestler& w : scan.wrestlers)
     if (!w.available && std::find(record.source_ids.begin(), record.source_ids.end(), w.source_id) != record.source_ids.end())
       return Result::Fail(w.name + " is not in the WWE 2K15 files found. Nothing has been changed.");
+  WWE15ImportOptions options;
+  options.existing_wrestler_looks = record.existing_wrestler_looks;
+  // #202 review: the checks the import makes before it starts run before Undo too, so a full disk or a long folder path
+  // stops the update with the old wrestlers still in.
+  {
+    const Result room = CheckWWE15ImportRoom(launcher_paths, scan, record.source_ids.size(), options);
+    if (!room.ok) return room;
+    // Fable review 11-28: the apply check (2 x staged + 256 MiB on the game, saves and launcher drives) also runs before
+    // Undo. The new import replaces about the files the old one did, so the old undo set's size stands in for "staged".
+    const uint64_t estimate = std::max<uint64_t>(TreeBytes(launcher_paths.backups_dir / "wwe15-import"), 512 * kMib);
+    std::string space_error;
+    for (const fs::path& where : {game_folder, launcher_paths.userdata_dir, launcher_paths.exe_dir})
+      if (!EnoughSpace(where, 2 * estimate + 256 * kMib, &space_error)) return Result::Fail(space_error);
+  }
   const Result out = UndoWWE15Import(launcher_paths, game_folder, progress, cancel);
   if (!out.ok) return out;
   CancelFlag keep_going{false};  // the old wrestlers are already out: finish putting them back
-  WWE15ImportOptions options;
-  options.existing_wrestler_looks = record.existing_wrestler_looks;
   const Result back = RunWWE15Import(launcher_paths, game_folder, scan, record.source_ids, progress, keep_going, summary, options);
-  if (!back.ok)
-    return Result::Fail("The old WWE 2K15 import was taken out, but importing again failed: " + back.error +
+  if (!back.ok) {
+    std::string why = back.error;
+    const std::string unchanged = " Nothing has been changed.";
+    if (const size_t at = why.find(unchanged); at != std::string::npos) why.erase(at, unchanged.size());
+    return Result::Fail("The old WWE 2K15 import was taken out, but importing again failed: " + why +
                         " Use Import from WWE 2K15 to bring them back.");
+  }
+  if (summary) summary->skipped.insert(summary->skipped.end(), retired.begin(), retired.end());
   return Result::Ok();
 }
 

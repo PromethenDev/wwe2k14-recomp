@@ -207,6 +207,15 @@ std::vector<std::string> WWE13ArenaGameFiles() {
           "pac/evt/evtgdhd.pac", "pac/evt/evtgdsd.pac", "pac/evt/evtmov.pac", "pac/misc02_ingame.pac"};
 }
 
+uint8_t WWE13ArenaRampType(uint32_t source_id) {
+  // WWE '13 misc.pac arena records (36 bytes, +4 id), byte +31, for the offered ids 5, 10, 15, 28-49 (Fable 11-26: matches
+  // each arena's floor geometry, e.g. bg28 slo_floor01 at height 180 like stock 2K14 arena 16).
+  switch (source_id) {
+    case 15: case 28: case 29: case 30: case 33: case 48: case 49: return 1;
+    default: return 0;
+  }
+}
+
 std::vector<std::string> WWE13ArenaSourceFiles(const std::vector<WWE13ArenaPort>& ports) {
   std::vector<std::string> files{"pac/menu/MatchHD.pac", "pac/menu/MatchSD.pac", "pac/game2dHD.pac", "pac/game2dSD.pac",
                                  "pac/evt/evtgdhd.pac", "pac/evt/evtgdsd.pac", "pac/evt/evtmov.pac"};
@@ -414,7 +423,7 @@ bool ConvertWWE13Arenas(const std::vector<WWE13ArenaPort>& ports, const WWE13Are
     Bytes picture;
     if (!MuasTexture(input.source.at("pac/menu/MatchHD.pac"), port.picture, &picture, error)) return false;
     pictures.emplace_back(port.tag, std::move(picture));
-    listing += std::to_string(port.target_id) + " " + port.tag + "\n";
+    listing += std::to_string(port.target_id) + " " + port.tag + " " + std::to_string(WWE13ArenaRampType(port.source_id)) + "\n";
   }
 
   for (const auto& [group, entry] : input.evtmov_added) {

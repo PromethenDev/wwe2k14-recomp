@@ -9,8 +9,8 @@ id15	slot	name	handle	donor	kind	orig14	entrance_pack	options	gender
 282	282	TYSON KIDD	@TJWilson	219	new		4		M
 299	168	TAMINA	@TaminaSnuka	290	new		4		F
 397	174	CURTIS AXEL	@RealCurtisAxel	319	new		4		M
-400	178	ERICK ROWAN	@ERICKROWAN	319	new		4	titantron=tag_0007	M
-401	182	LUKE HARPER	@LukeHarperWWE	319	new		4	victory15=400,titantron=tag_0007	M
+400	178	ERICK ROWAN	@ERICKROWAN	319	new		4	titantron=ent_0398	M
+401	182	LUKE HARPER	@LukeHarperWWE	319	new		4	victory15=400,titantron=ent_0398	M
 409	186	STING '99	@Sting	319	new		4		M
 410	262	STING '91	@Sting	319	new		4		M
 420	263	XAVIER WOODS	@XavierWoodsPhD	219	new		4		M
@@ -41,7 +41,7 @@ id15	slot	name	handle	donor	kind	orig14	entrance_pack	options	gender
 161	432	RANDY ORTON '15		161	new		3	gate-one	M
 131	433	CM PUNK '15		131	new		3	gate-one	M
 324	434	DANIEL BRYAN '15		324	new		3	gate-one	M
-368	435	ROMAN REIGNS '15		368	new		3	allow-no-victory,gate-one,titantron=tag_0008	M
+368	435	ROMAN REIGNS '15		368	new		3	allow-no-victory,gate-one,titantron=tag_0007	M
 107	436	KANE '15		107	new		3	gate-one	M
 109	437	HULK HOGAN '15		109	new		3	gate-one	M
 123	439	REY MYSTERIO '15		123	new		3	gate-one	M
@@ -74,7 +74,7 @@ id15	slot	name	handle	donor	kind	orig14	entrance_pack	options	gender
 359	399	CESARO '15		359	new		3	gate-one	M
 360	397	DAMIEN SANDOW '15		360	new		3	gate-one	M
 363	299	HOLLYWOOD HULK HOGAN '15		109	new		3	gate-one	M
-367	257	DEAN AMBROSE '15		367	new		3	allow-no-victory,gate-one,titantron=tag_0008	M
-369	159	SETH ROLLINS '15		369	new		3	allow-no-victory,gate-one,titantron=tag_0008	M
-370	375	DARREN YOUNG '15		370	new		3	allow-no-victory,gate-one	M
-371	373	TITUS O'NEIL '15		371	new		3	gate-one	M
+367	257	DEAN AMBROSE '15		367	new		3	allow-no-victory,gate-one,titantron=tag_0007	M
+369	438	SETH ROLLINS '15		369	new		3	allow-no-victory,gate-one,titantron=tag_0007	M
+370	216	DARREN YOUNG '15		370	new		3	allow-no-victory	M
+371	217	TITUS O'NEIL '15		371	new		3		M

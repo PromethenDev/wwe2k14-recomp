@@ -1,5 +1,52 @@
 # Changelog
 
+## v1.7.3 - 2026-11-28
+
+- **No more freeze after minimizing** the game in a window on the new renderer (Windows): memory kept growing and the
+  picture stayed frozen when you came back (GitHub #196).
+- **No more crash when you close the game** on the new renderer (Windows).
+- **30 fps mode with entrances turned off** on the new renderer: standard matches now run at 30 instead of 60. Please
+  tell us if a match type still runs at 60 (GitHub #41, #46).
+- **Fewer pauses the first time something is drawn:** more of the game's graphics are prepared before play, on the new
+  renderer (GitHub #197, part of it). Other causes of slow camera cuts are still open.
+- **Crash reports on the new renderer say where the game crashed** (Windows), so we can find causes faster.
+- **Imported wrestlers: possible fix for a freeze on some moves** (for example Kane '97-'99's ground grapple at the side): the
+  import left a few move slots empty. Import again to get them filled, for WWE '13 and WWE 2K15 imports. When you load an
+  older save, empty slots of imported wrestlers that other wrestlers normally use are filled too; moves you chose stay as
+  they are (new renderer only) (GitHub #195).
+- **WWE 2K15 imports: imported moves play correctly.** The import put each imported move's timing in the wrong place, so
+  imported moves could play like a different move (for example Sting's finishers), and some other wrestlers' moves
+  changed too. If you imported WWE 2K15 wrestlers before, press **Update** on the WWE 2K15 card (Mods > Import wrestlers) (GitHub #202, #163).
+- **WWE 2K15 imports: the right bodies and entrance films.** Seth Rollins '15, Titus O'Neil '15 and Darren Young '15
+  showed another wrestler's body; they now have their own. Teams show their own entrance films again (The Shield's
+  film was off by one, and Erick Rowan and Luke Harper show their leader's film). Press **Update** on the WWE 2K15 card
+  (Mods > Import wrestlers) (GitHub #151, #155).
+- **WWE '13 imports: no more wrong victory.** Imported wrestlers without their own WWE '13 victory celebrated like Brodus
+  Clay or AJ Lee; they now use a standard victory. Import them again to get this (GitHub #142).
+- **WWE '13 arenas with a raised stage or ramp** (for example RAW IS WAR '97): wrestlers walk on the ramp instead of sinking
+  through it. Import the arenas again (new renderer only) (GitHub #192, #144).
+- **WWE '13 arenas: entrances play in every imported arena.** One arena slot is a hidden test stage in WWE 2K14, and the
+  game skipped entrances there; an arena imported into that slot (often the sixth one you import) now has entrances like
+  the others (new renderer only).
+- **Imported wrestler listed as "Error Roster"** after loading an older save (for example British Bulldog): fixed, the save
+  now keeps the import's own place in the list (new renderer only) (GitHub #160).
+- **Blank or black wrestlers on the select screen** after visiting the import pages: fixed, the full grid shows again (new
+  renderer only) (GitHub #162, #192).
+- **Launcher:** the Game files page warns when the title update's data file (`m3_patch.pac`) is missing.
+- **Mods page, easier to use** (still experimental): three big boxes, **Import wrestlers** (WWE '13 and WWE 2K15),
+  **Gameplay** (weapon wheel, unlock everything including 30 Years of WrestleMania) and **Arenas** (WWE '13 arenas).
+  **Remove** asks first and takes off what sits on top in the right order, so you no longer have to undo imports one
+  by one. The Arenas box lists your imported arenas by name, each with its own **Remove** (the others stay where they
+  are).
+- **Troubleshooting (new)** replaces Bug Reports: a quick check of your game files, graphics, free space and imports,
+  each with a button that fixes it, common problems in plain words, and the bug report tools as before.
+- Known issues (planned for v1.7.4): imported WWE '13 arenas can show a blank name and a black preview picture when you
+  pick them before a match. With Locked 30 and entrances off, the loading screen after a match takes about twice as long.
+  If you imported WWE 2K15 wrestlers with v1.7.2 and keep playing on a save from then, Rowdy Roddy Piper and the two extra
+  HBK entries may still carry Seth Rollins '15, Titus O'Neil '15 or Darren Young '15's stats and moves. With two players
+  on the select screen and many imported wrestlers, paging the grid while the other player has a list open may crash the
+  game.
+
 ## v1.7.2 - 2026-11-23
 
 - **Faster match loading on the new renderer** (Vulkan, DirectX 12, DirectX 11): about as fast as the Xbox renderer

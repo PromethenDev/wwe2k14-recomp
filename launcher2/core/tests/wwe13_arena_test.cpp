@@ -283,6 +283,9 @@ int main() {
     TestSymlinkInstallTransaction();
     TestTables();
     TestArenaLightRows();
+    // #192/#144: raised WWE '13 arenas keep their ramp type (RAW IS WAR '97 = 28 raised, Vengeance = 10 flat)
+    if (WWE13ArenaRampType(28) != 1 || WWE13ArenaRampType(30) != 1 || WWE13ArenaRampType(10) != 0 || WWE13ArenaRampType(31) != 0)
+      throw std::runtime_error("arena ramp types wrong");
   } catch (const std::exception& e) {
     std::cerr << "wwe13_arena_test FAILED: " << e.what() << "\n";
     return 1;

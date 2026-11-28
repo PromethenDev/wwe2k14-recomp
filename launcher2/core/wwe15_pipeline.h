@@ -68,6 +68,12 @@ struct WWE15ImportRunResult {
 };
 
 // True when `pac` is a WWE 2K15 pac folder (checked by contents, no folder-name rules; WWE 2K14's own pac fails it).
+// GitHub #151 (Fable 11-26): WWE 2K14 builds six looks of five roster wrestlers from Create-a-Superstar data in
+// pac/ch/chHeads.pac group CASD (15902 Piper, 37202/37204 CM Punk + entrance, 37302 HBK referee, 37402 Heyman,
+// 37502 HBK WM29). The look code is id*100 + attire*10 + 2 and the game asks /CASD/<code> before any model file
+// (sub_822C3CB0, sub_8258D260), so an import in one of these slots shows that stock body and never opens its own
+// ch<id>_dlc pac (Seth Rollins '15 in 159 looked like Roddy Piper). They also replace those stock wrestlers.
+inline bool IsWWE2K14StockCasSlot(uint32_t id) { return id == 159 || (id >= 372 && id <= 375); }
 bool IsWWE15PacFolder(const std::filesystem::path& pac);
 
 // Finds the WWE 2K15 pac folder under `selected` by contents (ch/chEtc.pac with CHAR/PRO rows

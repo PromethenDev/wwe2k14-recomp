@@ -1,3 +1,4 @@
+#include "own_row_stub.h"
 #include <chrono>
 #include <cstdlib>
 // TEST-ONLY "unlock everything" switch (WWE2K14_UNLOCK_ALL=1, default OFF).
@@ -113,7 +114,10 @@ extern "C" PPC_FUNC(sub_827DAAA0) {
 // ======================================================================================================================
 #include <filesystem>
 #include <algorithm>
+#include "own_moves_fill.h"
 #include "own_slots_parse.h"
+#include "own_list_index.h"
+#include "own_grid_strip.h"
 #if defined(_WIN32)
 extern "C" __declspec(dllimport) unsigned long __stdcall GetModuleFileNameW(void*, wchar_t*, unsigned long);
 #endif
@@ -174,10 +178,12 @@ inline bool RowNonZero(uint8_t* base, uint32_t row) {
 // A stock placeholder over an imported row (P15MUS-3, 11-16): at match setup the game rewrites some own slots with WWE 2K14's
 // own stub row for that slot instead of zeroing them (e.g. 476: entrance music 255 = file offset 576, here 572). The entrance
 // then posts Play_MUS_0255 instead of the wrestler's theme. Treat it like an empty row: the boot copy goes back.
-inline bool RowIsStockStub(uint8_t* base, uint32_t row, const std::vector<uint8_t>& good) {
+inline bool RowIsStockStub(uint8_t* base, uint32_t id, uint32_t row, const std::vector<uint8_t>& good) {
   if (good.size() < 1272) return false;
   const uint16_t now = PPC_LOAD_U16(row + 572), boot = uint16_t((uint32_t(good[572]) << 8) | good[573]);
-  return now == 255 && boot != 255;
+  bool moves_differ = false;  // the 262 move slots: file offsets 4..527 = row bytes 0..523 (row = file - 4, as music 576 -> 572)
+  for (uint32_t i = 0; i < 524 && !moves_differ; ++i) moves_differ = PPC_LOAD_U8(row + i) != good[i];
+  return IsStockStub(id, now, boot, moves_differ);
 }
 std::map<uint32_t, uint32_t> g_rowAddr;
 uint64_t g_sweepFixed = 0;
@@ -195,7 +201,7 @@ inline void SweepAll(uint8_t* base) {
   last = now;
   for (auto& [id, g] : g_good) {
     const auto it = g_rowAddr.find(id);
-    if (g.empty() || it == g_rowAddr.end() || (RowNonZero(base, it->second) && !RowIsStockStub(base, it->second, g))) continue;
+    if (g.empty() || it == g_rowAddr.end() || (RowNonZero(base, it->second) && !RowIsStockStub(base, id, it->second, g))) continue;
     for (uint32_t i = 0; i < 1272; ++i) PPC_STORE_U8(it->second + i, g[i]);
     if (g_sweepFixed++ < 400) REXLOG_INFO("[own-slots] sweep refilled id {} (row=0x{:08X})", id, it->second);
   }
@@ -206,7 +212,7 @@ inline void KeepRow(uint8_t* base, uint32_t id, uint32_t row) {
   g_rowAddr[id] = row;
   SweepAll(base);
   auto& g = g_good[id];
-  if (RowNonZero(base, row) && !RowIsStockStub(base, row, g)) {
+  if (RowNonZero(base, row) && !RowIsStockStub(base, id, row, g)) {
     if (g.empty()) {
       g.resize(1272);
       for (uint32_t i = 0; i < 1272; ++i) g[i] = PPC_LOAD_U8(row + i);
@@ -219,8 +225,48 @@ inline void KeepRow(uint8_t* base, uint32_t id, uint32_t row) {
 }
 }  // namespace ownrow
 
+// #195: the saved move lists go over the live table (4 bytes, then 400 x 1272) in one copy of 601536 bytes; all three load paths
+// (sub_8290F488, sub_82B24740, sub_82919000) come through here. Fill empty slots of imports, see own_moves_fill.h.
+namespace ownrow {
+constexpr uint32_t kTable = 0x838918C8u;
+inline uint32_t RowAt(uint32_t id) { return kTable + 4 + (id - 100u) * ownslots::kRowSize; }
+inline std::vector<uint8_t> ReadRow(uint8_t* base, uint32_t id) {
+  std::vector<uint8_t> r(ownslots::kRowSize);
+  for (uint32_t i = 0; i < ownslots::kRowSize; ++i) r[i] = PPC_LOAD_U8(RowAt(id) + i);
+  return r;
+}
+inline void FillAfterLoad(uint8_t* base, const std::map<uint32_t, std::vector<uint8_t>>& before) {
+  ownslots::FillCount count;
+  for (uint32_t id = 100; id < 500; ++id)
+    if (!IsOwnId(id)) ownslots::CountRow(ReadRow(base, id).data(), &count);
+  std::set<uint16_t> barred;  // game data: 98 x (move, owner), u16 each
+  for (uint32_t k = 0; k < 98; ++k) barred.insert(PPC_LOAD_U16(0x82047148u + 4 * k));
+  std::lock_guard<std::mutex> lk(g_mu);
+  int total = 0;
+  for (const auto& [id, live] : before) {
+    const auto g = g_good.find(id);
+    const std::vector<uint8_t>& imported = g != g_good.end() && g->second.size() == ownslots::kRowSize ? g->second : live;
+    std::vector<uint8_t> r = ReadRow(base, id);
+    const int n = ownslots::FillEmptyMoves(r.data(), imported.data(), count, barred);
+    if (n == 0) continue;
+    for (uint32_t i = 2 * ownslots::kFirstMove; i < 2 * ownslots::kEndMove; ++i) PPC_STORE_U8(RowAt(id) + i, r[i]);
+    total += n;
+    REXLOG_INFO("[own-slots] id {}: {} empty saved move slots filled from the import", id, n);
+  }
+  REXLOG_INFO("[own-slots] save load: {} empty move slots filled ({} imports, {} playable rows)", total, before.size(), count.rows);
+}
+}  // namespace ownrow
+
 extern "C" PPC_FUNC(__imp__sub_82C7C8F0);
 extern "C" PPC_FUNC(sub_82C7C8F0) {
+  if (ctx.r3.u32 == ownrow::kTable && ctx.r5.u32 >= 4 + 400 * ownslots::kRowSize && OwnSlotsOn()) {
+    std::map<uint32_t, std::vector<uint8_t>> before;
+    for (uint32_t id : g_ownIds)
+      if (id >= 100 && id < 500) before[id] = ownrow::ReadRow(base, id);
+    __imp__sub_82C7C8F0(ctx, base);
+    ownrow::FillAfterLoad(base, before);
+    return;
+  }
   if (OwnSlotsOn() && !g_ownIds.empty()) {
     const uint32_t dest = ctx.r3.u32, size = ctx.r5.u32;
     const uint32_t prof = PPC_LOAD_U32(0x8376F410);
@@ -233,6 +279,8 @@ extern "C" PPC_FUNC(sub_82C7C8F0) {
           for (int i = 0; i < 204; ++i) keep[k * 204 + i] = PPC_LOAD_U8(dest + (g_ownIds[k] - 100u) * 204 + i);
       __imp__sub_82C7C8F0(ctx, base);
       if (exact) {
+        std::map<uint32_t, uint16_t> live_index;  // own id -> imported list index (before the save copy)
+        for (size_t k = 0; k < n; ++k) live_index[g_ownIds[k]] = ownlist::Index(&keep[k * 204]);
         for (size_t k = 0; k < n; ++k) {
           const uint32_t a = dest + (g_ownIds[k] - 100u) * 204;
           // 'record is valid' = on the roster (+16 == 1) or an add-on record (+17 != 0). +16 added 11-15 because the
@@ -241,6 +289,28 @@ extern "C" PPC_FUNC(sub_82C7C8F0) {
           const bool loaded_empty = PPC_LOAD_U8(a + 16) == 0 && PPC_LOAD_U8(a + 17) == 0;
           if (kept_valid && loaded_empty)
             for (int i = 0; i < 204; ++i) PPC_STORE_U8(a + i, keep[k * 204 + i]);
+          else {  // #160: a saved list index from an older import can collide with another wrestler's
+            uint8_t saved[204];
+            for (int i = 0; i < 204; ++i) saved[i] = PPC_LOAD_U8(a + i);
+            if (ownlist::ShouldRestoreIndex(&keep[k * 204], saved)) {
+              PPC_STORE_U8(a + ownlist::kIndexAt, keep[k * 204 + ownlist::kIndexAt]);
+              PPC_STORE_U8(a + ownlist::kIndexAt + 1, keep[k * 204 + ownlist::kIndexAt + 1]);
+              REXLOG_INFO("[own-slots] id {}: saved list index {} -> imported {}", g_ownIds[k], ownlist::Index(saved),
+                          ownlist::Index(&keep[k * 204]));
+            }
+          }
+        }
+        // review 11-26: a save that still holds records of an earlier, larger import can share an index with the live one
+        std::vector<ownlist::Rec> recs;
+        for (uint32_t id = 100; id < 500; ++id) {
+          uint8_t r[18];
+          for (int i = 0; i < 18; ++i) r[i] = PPC_LOAD_U8(dest + (id - 100u) * 204 + i);
+          recs.push_back({id, ownlist::InUse(r), ownlist::Index(r)});
+        }
+        for (const auto& [id, idx] : ownlist::PlanUnique(recs, live_index)) {
+          const uint32_t a = dest + (id - 100u) * 204;
+          REXLOG_INFO("[own-slots] id {}: list index {} still shared after load -> {}", id, PPC_LOAD_U16(a + ownlist::kIndexAt), idx);
+          PPC_STORE_U16(a + ownlist::kIndexAt, idx);
         }
       }
       return;
@@ -552,6 +622,19 @@ extern "C" PPC_FUNC(sub_8282E218) {
     // on a filled cell of the next row, put the cursor on the nearest filled cell of the next row that has one (Up from
     // the strip: the lowest such row). Down into rows that are all empty keeps the game's move (to the strip).
     const int32_t nr = int32_t(PPC_LOAD_U32(prow)), nc = int32_t(PPC_LOAD_U32(pcol));
+    // GitHub #162/#192 (Fable 11-26): the Custom / Downloaded / Managers lists open from the button strip without a grid
+    // redraw, so an import page left on screen showed behind them as a few faces and black cells ("blank wrestlers"). The
+    // strip is reached only from the last import page: when Down lands on it from an import page, show page 0 again
+    // (redraw here, in the grid state, as the paging above does; a redraw once a list is open crashed, run imp1126-x).
+    if (down && owngridstrip::ResetToPage0(uint32_t(nr), 0, page)) {
+      owngrid::g_page.store(0);
+      PPC_STORE_U32(screen + 0x1B140, 0);
+      PPCContext c = ctx;
+      c.r3.u64 = screen;
+      sub_82832B48(c, base);
+      REXLOG_INFO("[own-grid] down to the button strip from import page {}: grid back to page 0", page);
+      return;
+    }
     // The game refused the move (cursor stays where it was): its decision, never turn it into a move.
     if (nr == oldr && nc == oldc) return;
     uint32_t ids[4][23];
@@ -615,6 +698,30 @@ extern "C" PPC_FUNC(sub_8282E218) {
   owngrid::t_frozenByMover = false;
   REXLOG_INFO("[own-grid] {} -> table {} page {}/{} cursor col {} row {} (id {})", down ? "down" : "up", k, np, pages, bc, br,
               ids[br][bc]);
+}
+
+// #162 review 11-26: cursor placement (sub_8285C8F8, r3 = player P; writes col P+80, row P+64; select screen *(P+264)) can put the
+// cursor on the button strip while an import page is shown (an id the hooked id->cell lookup does not find on that page).
+// Same page-0 rule as the mover, only in the grid state (no list open: a redraw with a list open crashed, run imp1126-x).
+extern "C" PPC_FUNC(__imp__sub_8285C8F8);
+extern "C" PPC_FUNC(sub_8285C8F8) {
+  const uint32_t p = ctx.r3.u32;
+  __imp__sub_8285C8F8(ctx, base);
+  if (!owngrid::Mode() || !OwnSlotsOn() || p < 0x10000u || p >= 0xC0000000u) return;
+  const uint32_t page = owngrid::g_page.load();
+  if (!owngridstrip::ResetToPage0(PPC_LOAD_U32(p + 64), PPC_LOAD_U32(p + 37068), page)) return;
+  // Review 11-26: P+264 holds the select-screen object S; the grid view (the "screen" the redraw, its latch and GridOf take)
+  // is *(S+56796), used only while *(S+48428) == 0 (sub_82831120, 48.cpp:47511-47522; sub_82833E18, 48.cpp:53096-53128).
+  const uint32_t sel = PPC_LOAD_U32(p + 264);
+  if (sel < 0x10000u || sel >= 0xC0000000u || PPC_LOAD_U32(sel + 48428) != 0) return;
+  const uint32_t screen = PPC_LOAD_U32(sel + 56796);
+  if (screen < 0x10000u || screen >= 0xC0000000u || PPC_LOAD_U32(screen + 16) != sel || !owngrid::GridOf(base, screen)) return;
+  owngrid::g_page.store(0);
+  PPC_STORE_U32(screen + 0x1B140, 0);
+  PPCContext c = ctx;
+  c.r3.u64 = screen;
+  sub_82832B48(c, base);
+  REXLOG_INFO("[own-grid] cursor placed on the button strip on import page {}: grid back to page 0", page);
 }
 
 // sub_827DC258 (recomp.45.cpp): id -> pointer to the unpacked 1272 B profile row (0 if none).

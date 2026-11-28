@@ -11,6 +11,7 @@
 #include "wwe15_pipeline.h"
 
 #include <filesystem>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -46,10 +47,15 @@ bool IsWWE15DiscImage(const std::filesystem::path& iso);
 std::filesystem::path FindWWE15DiscImage(const std::filesystem::path& selected);
 // Copies the files the import reads out of the disc image into dest/pac: the pac folder's own files, evt/Entrance*,
 // evt/entrance*, evt/Winning*, evt/evtobj.pac, menu/menuHD2.pac + menuSD2.pac, ch/chEtc.pac and the models of
-// `model_ids` (plus ch424/ch398, which the contents check needs). Checks the free space first.
+// `model_ids` (plus ch424/ch398, which the contents check needs), the chosen wrestlers' own films (ent_NNNN), every team
+// film (tag_*) and the films named in `film_names` (recipe option titantron=NAME -> movies/titantron/NAME_0_0.bk2, e.g.
+// ent_0398 for a Wyatt Family member who has no film of his own). Checks the free space first.
 bool ExtractWWE15DiscFiles(const std::filesystem::path& iso, const std::filesystem::path& dest,
                            const std::vector<uint32_t>& model_ids, const ProgressFn& progress,
-                           const CancelFlag* cancel, std::string* error);
+                           const CancelFlag* cancel, std::string* error,
+                           const std::vector<std::string>& film_names = {});
+// The film names a recipe's titantron=NAME options ask for (NAME only, checked the same way the import checks them).
+std::vector<std::string> WWE15RecipeFilmNames(const std::set<std::string>& options);
 
 // The whole-PC search behind the WWE 2K15 picker: every drive (game_search.h), each folder listed once and judged by
 // names; returns the first WWE 2K15 pac folder (IsWWE15PacFolder) or WWE 2K15 disc image (IsWWE15DiscImage), or empty.
@@ -63,6 +69,10 @@ struct WWE15ImportSummary {
   // Wrestlers left out because only they failed (the rest were imported), each "NAME: plain reason".
   std::vector<std::string> skipped;
 };
+// #151 review: ids an older import brought that the current recipe no longer lists (Titus '15 and Darren Young '15 were
+// parked: their slots are stock wrestlers). Removes them from `ids` and returns one "NAME: reason" line each, so a re-import
+// leaves them out instead of failing after the old import was taken out.
+std::vector<std::string> DropRetiredWWE15Ids(const std::vector<WWE15ImportPort>& recipes, std::vector<uint32_t>* ids);
 Result RunWWE15Import(const Paths& launcher_paths, const std::filesystem::path& game_folder,
                      const WWE15ImportScan& scan, const std::vector<uint32_t>& selected_source_ids,
                      const ProgressFn& progress, CancelFlag& cancel, WWE15ImportSummary* summary,
@@ -88,8 +98,14 @@ bool ReadWWE15ImportRecord(const Paths& launcher_paths, WWE15ImportRecord* recor
 
 // 2 = own WWE 2K15 titantrons (1.6.2). Imports made with an older launcher keep a stand-in film and, before 1.6.1, a
 // donor theme; the Mods page offers to bring them up to date (GitHub #155).
-constexpr uint32_t kWWE15ImportVersion = 3;
+// 4: ported moves get their own events and data words (#202); imports up to 1.7.3 candidate 2 are offered Update wrestlers.
+// 5: team films fixed (#151 #155): Shield '15 members had the DX film, Rowan/Harper the Shield film; version-4 imports too.
+constexpr uint32_t kWWE15ImportVersion = 5;
 bool WWE15ImportOutdated(const Paths& launcher_paths);
+// The checks RunWWE15Import makes before changing anything (folder path length, free space where it stages); the update
+// runs them before it takes the old import out.
+Result CheckWWE15ImportRoom(const Paths& launcher_paths, const WWE15ImportScan& scan, size_t wrestlers,
+                            const WWE15ImportOptions& options);
 // Takes the WWE 2K15 wrestlers out (their own Undo) and imports the same ones again with this launcher. Without an import
 // record (imports before 1.6.1) the wrestlers are own-slots.txt's WWE 2K15 slots and WWE 2K15 is searched for on this PC.
 // If the new import fails after the old one was taken out, the error says so (the player imports again by hand).

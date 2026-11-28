@@ -12,6 +12,7 @@
 #include <chrono>
 
 #include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -100,6 +101,7 @@ int Usage() {
                "       wwe15_convert_probe rows G15_CHETC G14_CHETC BUILT_CHETC PEOPLE_TXT   (compare rows)\n"
                "       wwe15_convert_probe waze CM15 BASE_CM BUILT_CM PEOPLE_TXT   (lines: S T ported ids...)\n"
                "       wwe15_convert_probe prm M3_15 BASE_M3_PATCH BUILT_M3_PATCH IDS_TXT\n"
+               "       wwe15_convert_probe prmcheck M3_15 BASE_M3_PATCH IDS_TXT   (loader sums, stock and ported moves)\n"
                "       wwe15_convert_probe createmode CM15 BASE_CM BUILT_CM PEOPLE_TXT D004_IDS_TXT   (WAZE+owners+MOTC, whole file)\n"
                "       wwe15_convert_probe d4 IDS_TXT G15_PAC_DIR BASE_DLC_MOT04 BUILT_DLC_MOT04 ROUTE_PAC...\n"
                "       wwe15_convert_probe plan G14_PAC_DIR ADDON_MOT_LIST G15_PAC_DIR MOVES_TSV PEOPLE_TXT(S DONOR)\n"
@@ -331,6 +333,86 @@ int main(int argc, char** argv) {
     std::cout << "dlc_mot04 " << out.size() << " vs built " << built.size() << (out == built ? " IDENTICAL" : " DIFF") << "\n";
     return out == built ? 0 : 3;
   }
+  if (command == "prmcheck") {
+    // The game's loader (sub_82259328) over 2K14 before/after an import and over 2K15: exact sums, stock moves unchanged,
+    // ported moves equal to their 2K15 originals. Test tool only.
+    if (argc != 5) return Usage();
+    WWE15Bytes m15, base, out;
+    if (!ReadAll(argv[2], &m15) || !ReadAll(argv[3], &base)) { std::cerr << "cannot read\n"; return 1; }
+    std::ifstream in(argv[4]);
+    std::vector<uint16_t> ids;
+    for (uint32_t id = 0; in >> id;) ids.push_back(uint16_t(id));
+    WWE15PrmReport report;
+    std::string error;
+    if (!ExtendWWE15Prm6(base, m15, ids, &out, &report, &error)) { std::cerr << "FAIL extend: " << error << "\n"; return 1; }
+    auto unz = [&](const WWE15Bytes& raw, WWE15Bytes* plain) {
+      return raw.size() >= 4 && std::memcmp(raw.data(), "ZLIB", 4) == 0 ? DecodeWWE13ZlibLeaf(raw, plain, &error) : DecodeWWE13Bpe(raw, plain, &error);
+    };
+    auto tables = [&](const WWE15Bytes& pac, const char* name, std::map<uint32_t, WWE15Bytes>* t) {
+      std::vector<WWE13PacGroupData> groups;
+      if (!ReadWWE13PacGroups(pac, &groups, &error)) return false;
+      const WWE15Bytes* prm = nullptr;
+      for (const auto& g : groups)
+        for (const auto& e : g.entries) {
+          std::string n = e.name;
+          while (!n.empty() && (n.back() == '\0' || n.back() == ' ')) n.pop_back();
+          if (!prm && n == name) prm = &e.data;
+        }
+      std::vector<WWE13PachLeafData> outer, inner;
+      if (!prm || !ReadWWE13PachLeaves(*prm, &outer, &error)) { error = std::string(name) + " not found. " + error; return false; }
+      for (const auto& l : outer)
+        if (l.id == 0) {
+          WWE15Bytes plain;
+          if (!unz(l.data, &plain) || !ReadWWE13PachLeaves(plain, &inner, &error)) return false;
+          for (const auto& x : inner)
+            if (!unz(x.data, &(*t)[x.id])) return false;
+        }
+      return t->count(4) && t->count(5) && t->count(6) && t->count(7);
+    };
+    auto be = [](const WWE15Bytes& b, size_t at, int n) { uint32_t v = 0; for (int i = 0; i < n; ++i) v = v << 8 | b[at + i]; return v; };
+    using Moves = std::map<uint16_t, std::pair<std::vector<uint32_t>, std::vector<uint32_t>>>;
+    auto load = [&](const std::map<uint32_t, WWE15Bytes>& t, const char* what, Moves* r) {
+      const WWE15Bytes &l4 = t.at(4), &l5 = t.at(5), &l6 = t.at(6), &l7 = t.at(7);
+      uint64_t base4 = 0, end = 0, max_end = 0, word = 0;
+      bool ok = true;
+      for (size_t o = 0; o + 12 <= l4.size(); o += 12) {
+        uint64_t start = be(l4, o + 4, 4);
+        const uint32_t n = be(l4, o + 8, 2);
+        if (start == 0 && o) base4 = end;
+        start += base4; end = start + n; max_end = std::max(max_end, end);
+        if (end * 4 > l5.size()) { std::cout << what << ": move " << be(l4, o, 2) << " events past leaf 5\n"; ok = false; break; }
+        for (uint64_t k = start; k < end; ++k) (*r)[uint16_t(be(l4, o, 2))].first.push_back(be(l5, k * 4, 4));
+      }
+      for (size_t o = 0; o + 32 <= l6.size(); o += 32)
+        for (int k = 0; k < 5; ++k)
+          for (uint32_t n = l6[o + 4 + k]; n--; ++word) {
+            if ((word + 1) * 4 > l7.size()) { std::cout << what << ": move " << be(l6, o, 2) << " words past leaf 7\n"; return false; }
+            (*r)[uint16_t(be(l6, o, 2))].second.push_back(be(l7, word * 4, 4));
+          }
+      std::cout << what << ": leaf4 rows " << l4.size() / 12 << " events used " << max_end << " of " << l5.size() / 4 << ", leaf6 rows "
+                << l6.size() / 32 << " words used " << word << " of " << l7.size() / 4 << "\n";
+      return ok;
+    };
+    std::map<uint32_t, WWE15Bytes> t14, t15, tout;
+    if (!tables(base, "PRM6", &t14) || !tables(m15, "PRM", &t15) || !tables(out, "PRM6", &tout)) { std::cerr << "FAIL tables: " << error << "\n"; return 1; }
+    Moves a, b, c;
+    const bool l14 = load(t14, "2K14 stock", &a), l15 = load(t15, "2K15", &b), lo = load(tout, "2K14 after import", &c);
+    size_t stock_same = 0, stock_diff = 0, port_same = 0, port_diff = 0;
+    for (const auto& [id, mv] : a) {
+      if (c.count(id) && c.at(id) == mv) ++stock_same;
+      else { ++stock_diff; if (stock_diff <= 10) std::cout << "stock move " << id << " changed\n"; }
+    }
+    const std::set<uint16_t> already(report.already.begin(), report.already.end());
+    for (uint16_t id : ids) {
+      if (already.count(id)) continue;
+      if (b.count(id) && c.count(id) && c.at(id) == b.at(id)) ++port_same;
+      else { ++port_diff; std::cout << "ported move " << id << " differs from 2K15 (events " << (c.count(id) ? c.at(id).first.size() : 0)
+                                    << " vs " << (b.count(id) ? b.at(id).first.size() : 0) << ")\n"; }
+    }
+    std::cout << "stock moves same " << stock_same << " changed " << stock_diff << "; ported same " << port_same << " differ " << port_diff
+              << "; already " << already.size() << "\n";
+    return l14 && l15 && lo && !stock_diff && !port_diff ? 0 : 3;
+  }
   if (command == "plan") {
     if (argc != 7) return Usage();
     std::string error;
@@ -376,10 +458,7 @@ int main(int argc, char** argv) {
       facts.waze15.insert(uint16_t(w15[kWWE15WazeHeader + kWWE15WazeRecord * i + 152] | (w15[kWWE15WazeHeader + kWWE15WazeRecord * i + 153] << 8)));
     WWE13RawRowMap p15, p14;
     if (!ReadWWE13PacRows(c15, "CHAR", "PRO", &p15, &error) || !ReadWWE13PacRows(c14, "CHAR", "PRO", &p14, &error)) { std::cerr << "FAIL: " << error << "\n"; return 1; }
-    for (const auto& [id, r] : p14) {
-      if (r.size() != 1276 || (r[576] | (r[577] << 8)) == 255) continue;
-      for (size_t s = 0; s < 262; ++s) { const uint16_t m = uint16_t(r[4 + 2 * s] | (r[5 + 2 * s] << 8)); if (m) facts.playable14.insert(m); }
-    }
+    for (const auto& [id, r] : p14) AddWWE15PlayableRow(r, &facts);
     std::ifstream rin(argv[5]);
     std::string rules_text((std::istreambuf_iterator<char>(rin)), std::istreambuf_iterator<char>());
     WWE15MoveRules rules;
@@ -525,6 +604,7 @@ int main(int argc, char** argv) {
     WWE15ImportOptions options;
     options.audio = std::getenv("P15_AUDIO_OFF") == nullptr;  // python-equal music selectors unless asked
     options.titantrons = true;
+    if (const char* bink = std::getenv("WWE15_BINK_CONVERTER")) paths.bink_converter_executable = bink;  // films, not stand-ins
     WWE15ImportRunResult result;
     const auto t0 = std::chrono::steady_clock::now();
     if (!RunWWE15ImportStages(paths, chosen, argv[9], options, &result, &error,

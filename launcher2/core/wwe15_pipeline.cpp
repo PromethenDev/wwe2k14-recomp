@@ -391,6 +391,9 @@ bool ReadWWE15ImportRecipes(const fs::path& file, std::vector<WWE15ImportPort>* 
       if (f[9] == "F") p.gender = "F";
       else if (f[9] != "M") return Fail(error, "data/wwe2k15-ports.tsv line " + std::to_string(number) + ": gender must be M or F.");
       if (p.entrance_pack < 3 || p.entrance_pack > 5) return Fail(error, "data/wwe2k15-ports.tsv line " + std::to_string(number) + ": entrance pack must be 3, 4 or 5.");
+      if (IsWWE2K14StockCasSlot(p.target_id))
+        return Fail(error, "data/wwe2k15-ports.tsv line " + std::to_string(number) + ": slot " + std::to_string(p.target_id) +
+                               " is a WWE 2K14 wrestler built from a Create-a-Superstar file; an import there shows his body.");
       ports->push_back(std::move(p));
     } catch (const std::exception&) {
       return Fail(error, "data/wwe2k15-ports.tsv line " + std::to_string(number) + ": a number could not be read.");
@@ -612,10 +615,7 @@ bool RunWWE15ImportStages(const WWE15ImportPaths& paths, const std::vector<WWE15
     return Fail(error, "WWE 2K15 createmode.pac has no readable move list (MOVS/WAZE).");
   for (size_t i = 0; i < Le32(waze15, 4) && kWWE15WazeHeader + kWWE15WazeRecord * (i + 1) <= waze15.size(); ++i)
     facts.waze15.insert(Le16(waze15, kWWE15WazeHeader + kWWE15WazeRecord * i + 152));
-  for (const auto& [id, r] : pro14) {
-    if (r.size() != 1276 || Le16(r, 576) == 255) continue;
-    for (size_t s = 0; s < 262; ++s) if (Le16(r, 4 + 2 * s)) facts.playable14.insert(Le16(r, 4 + 2 * s));
-  }
+  for (const auto& [id, r] : pro14) AddWWE15PlayableRow(r, &facts);
   WWE15MoveRules rules;
   {
     Bytes raw;

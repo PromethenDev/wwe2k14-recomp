@@ -197,7 +197,48 @@ const Bytes* Find(const std::vector<std::pair<uint32_t, Bytes>>& v, uint32_t id)
     if (k == id) return &d;  // python dict(...)[k]: last wins; tables never repeat an ID
   return nullptr;
 }
-constexpr size_t RowSize(uint32_t leaf) { return leaf == 0 ? 40 : leaf == 1 ? 28 : leaf == 4 ? 12 : leaf == 6 ? 32 : 0; }
+constexpr size_t RowSize(uint32_t leaf) { return leaf == 0 ? 40 : leaf == 1 ? 28 : leaf == 2 ? 20 : leaf == 4 ? 12 : leaf == 6 ? 32 : 0; }
+
+// Rows of leaf 4 (timed events, 4 bytes each in leaf 5) and leaf 6 (five count bytes at +4, 4-byte words in leaf 7) own their data
+// in ROW ORDER; the game's loader (sub_82259328) says so. Leaf 4: a row whose start is 0 (not the first row) opens a block at
+// the end of the previous row, and every start is relative to its block. Leaf 6 has no start at all. Copying a leaf-4 start as
+// if it were absolute gave every ported move another move's events until 2026-11-24.
+struct OwnedRow {
+  Bytes be, le;            // the row and its little-endian mirror
+  Bytes data_be, data_le;  // its events (leaf 4) or words (leaf 6)
+};
+bool ReadOwnedRows(uint32_t leaf, const Bytes& be, const Bytes& le, const Bytes& data_be, const Bytes& data_le, const std::string& what,
+                   std::map<uint32_t, OwnedRow>* rows, std::string* error) {
+  const size_t sz = RowSize(leaf);
+  if (be.size() % sz || le.size() != be.size() || data_be.size() != data_le.size())
+    return Fail(error, what + " leaf " + std::to_string(leaf) + " and its mirror have unexpected sizes.");
+  uint64_t base = 0, previous_end = 0;
+  for (size_t o = 0; o < be.size(); o += sz) {
+    uint64_t start = 0, count = 0;
+    if (leaf == 4) {
+      const uint32_t rel = Be32(be, o + 4);
+      count = Be16(be, o + 8);
+      if (Le32(le, o + 4) != rel || Le16(le, o + 8) != count)
+        return Fail(error, "Move " + std::to_string(Be16(be, o)) + ": " + what + " leaf 4 and its mirror disagree.");
+      if (rel == 0 && o) base = previous_end;
+      start = base + rel;
+    } else {
+      for (size_t k = 4; k < 9; ++k) count += be[o + k];
+      start = previous_end;
+    }
+    if ((start + count) * 4 > data_be.size())
+      return Fail(error, "Move " + std::to_string(Be16(be, o)) + ": " + what + " leaf " + std::to_string(leaf) + " points past leaf " +
+                             std::to_string(leaf + 1) + ".");
+    previous_end = start + count;
+    OwnedRow row;
+    const auto cut = [](const Bytes& b, uint64_t at, uint64_t n) { return Bytes(b.begin() + std::ptrdiff_t(at), b.begin() + std::ptrdiff_t(at + n)); };
+    row.be = cut(be, o, sz); row.le = cut(le, o, sz);
+    row.data_be = cut(data_be, start * 4, count * 4); row.data_le = cut(data_le, start * 4, count * 4);
+    if (!rows->emplace(Be32(be, o), std::move(row)).second)
+      return Fail(error, what + " leaf " + std::to_string(leaf) + " holds the same row twice (move " + std::to_string(Be16(be, o)) + ").");
+  }
+  return true;
+}
 
 }  // namespace
 
@@ -226,7 +267,7 @@ bool ReadWWE15PrmTables(const WWE15Bytes& wwe15_m3_pac, std::map<uint32_t, WWE15
     if (!Unz(v, &plain, &detail)) return Fail(error, "WWE 2K15 PRM leaf " + std::to_string(k) + " could not be unpacked: " + detail);
     t15[k] = std::move(plain);
   }
-  for (uint32_t k : {0u, 1u, 4u, 5u, 6u, 10u, 11u, 14u, 15u, 16u})
+  for (uint32_t k : {0u, 1u, 2u, 4u, 5u, 6u, 7u, 10u, 11u, 12u, 14u, 15u, 16u, 17u})
     if (!t15.count(k)) return Fail(error, "WWE 2K15 PRM leaf " + std::to_string(k) + " is missing.");
 
   return true;
@@ -260,7 +301,7 @@ bool ExtendWWE15Prm6(const WWE15Bytes& m3_patch_pac, const WWE15Bytes& wwe15_m3_
     if (!Unz(v, &plain, &detail)) return Fail(error, "PRM6 leaf " + std::to_string(k) + " could not be unpacked: " + detail);
     lv[k] = std::move(plain);
   }
-  for (uint32_t k : {0u, 1u, 4u, 5u, 6u, 10u, 11u, 14u, 15u, 16u})
+  for (uint32_t k : {0u, 1u, 2u, 4u, 5u, 6u, 7u, 10u, 11u, 12u, 14u, 15u, 16u, 17u})
     if (!lv.count(k)) return Fail(error, "PRM6 leaf " + std::to_string(k) + " is missing.");
 
   // rows of a move in a table (in table order)
@@ -293,16 +334,13 @@ bool ExtendWWE15Prm6(const WWE15Bytes& m3_patch_pac, const WWE15Bytes& wwe15_m3_
   }
 
   std::map<uint32_t, Bytes> nw;
-  const size_t base5 = lv[5].size() / 4;
-  Bytes add5, add15;
-  for (uint32_t leaf : {0u, 1u, 4u, 6u}) {
+  for (uint32_t leaf : {0u, 1u, 2u}) {
     const size_t sz = RowSize(leaf);
     const Bytes& old = lv[leaf];
     const Bytes& oldle = lv[leaf + 10];
     if (old.size() % sz != 0 || oldle.size() != old.size())
-      return Fail(error, "PRM6 leaf " + std::to_string(leaf) + " is " + std::to_string(old.size()) +
-                             " bytes (mirror " + std::to_string(oldle.size()) + "); a multiple of " +
-                             std::to_string(sz) + " with an equal mirror expected.");
+      return Fail(error, "PRM6 leaf " + std::to_string(leaf) + " is " + std::to_string(old.size()) + " bytes (mirror " +
+                             std::to_string(oldle.size()) + "); a multiple of " + std::to_string(sz) + " with an equal mirror expected.");
     std::map<uint32_t, std::pair<Bytes, Bytes>> rows;  // key (BE u32 of the first 4 bytes) -> (be, le); last wins
     for (size_t o = 0; o < old.size(); o += sz)
       rows[Be32(old, o)] = {Bytes(old.begin() + o, old.begin() + o + sz), Bytes(oldle.begin() + o, oldle.begin() + o + sz)};
@@ -312,24 +350,8 @@ bool ExtendWWE15Prm6(const WWE15Bytes& m3_patch_pac, const WWE15Bytes& wwe15_m3_
     for (size_t o = 0; o + sz <= x.size(); o += sz) {
       if (!todo.count(Be16(x, o))) continue;
       if (o + sz > y.size()) return Fail(error, "WWE 2K15 PRM mirror leaf " + std::to_string(leaf + 10) + " is shorter than leaf " + std::to_string(leaf) + ".");
-      Bytes be(x.begin() + o, x.begin() + o + sz), le(y.begin() + o, y.begin() + o + sz);
-      if (leaf == 4) {
-        const uint32_t off = Be32(be, 4);
-        const uint16_t cnt = Be16(be, 8);
-        if (Le32(le, 4) != off || Le16(le, 8) != cnt)
-          return Fail(error, "Move " + std::to_string(Be16(be, 0)) + ": WWE 2K15 PRM leaf 4 and its mirror disagree.");
-        if ((uint64_t(off) + cnt) * 4 > t15[5].size() || (uint64_t(off) + cnt) * 4 > t15[15].size())
-          return Fail(error, "Move " + std::to_string(Be16(be, 0)) + ": WWE 2K15 PRM leaf 4 points past leaf 5.");
-        const uint32_t now = static_cast<uint32_t>(base5 + add5.size() / 4);
-        add5.insert(add5.end(), t15[5].begin() + off * 4, t15[5].begin() + (off + cnt) * 4);
-        add15.insert(add15.end(), t15[15].begin() + off * 4, t15[15].begin() + (off + cnt) * 4);
-        be[4] = uint8_t(now >> 24); be[5] = uint8_t(now >> 16); be[6] = uint8_t(now >> 8); be[7] = uint8_t(now);
-        PutLe32(&le, 4, now);
-      }
-      if (rows.count(Be32(be, 0)))
-        return Fail(error, "Move " + std::to_string(Be16(be, 0)) + ": a PRM6 leaf " + std::to_string(leaf) +
-                               " row with the same key is already there.");
-      rows[Be32(be, 0)] = {be, le};
+      if (!rows.emplace(Be32(x, o), std::make_pair(Bytes(x.begin() + o, x.begin() + o + sz), Bytes(y.begin() + o, y.begin() + o + sz))).second)
+        return Fail(error, "Move " + std::to_string(Be16(x, o)) + ": a PRM6 leaf " + std::to_string(leaf) + " row with the same key is already there.");
       ++got;
     }
     rep.rows_added[leaf] = got;
@@ -338,9 +360,66 @@ bool ExtendWWE15Prm6(const WWE15Bytes& m3_patch_pac, const WWE15Bytes& wwe15_m3_
     nw[leaf] = std::move(a);
     nw[leaf + 10] = std::move(b);
   }
-  nw[5] = lv[5]; nw[5].insert(nw[5].end(), add5.begin(), add5.end());
-  nw[15] = lv[15]; nw[15].insert(nw[15].end(), add15.begin(), add15.end());
-  rep.rows_added[5] = add5.size() / 4;
+  for (uint32_t leaf : {4u, 6u}) {
+    std::map<uint32_t, OwnedRow> rows, rows15;
+    if (!ReadOwnedRows(leaf, lv[leaf], lv[leaf + 10], lv[leaf + 1], lv[leaf + 11], "PRM6", &rows, error) ||
+        !ReadOwnedRows(leaf, t15[leaf], t15[leaf + 10], t15[leaf + 1], t15[leaf + 11], "WWE 2K15 PRM", &rows15, error)) return false;
+    rep.rows_added[leaf] = 0;
+    size_t words = 0;
+    for (auto& [key, row] : rows15) {
+      if (!todo.count(uint16_t(key >> 16))) continue;
+      words += row.data_be.size() / 4;
+      if (!rows.emplace(key, std::move(row)).second)
+        return Fail(error, "Move " + std::to_string(key >> 16) + ": a PRM6 leaf " + std::to_string(leaf) + " row with the same key is already there.");
+      ++rep.rows_added[leaf];
+    }
+    rep.rows_added[leaf + 1] = words;
+    Bytes a, b, da, db;
+    for (auto& [key, row] : rows) {
+      if (leaf == 4) {  // one block: starts count from the first row (a later row with start 0 only follows empty rows)
+        const uint32_t now = uint32_t(da.size() / 4);
+        row.be[4] = uint8_t(now >> 24); row.be[5] = uint8_t(now >> 16); row.be[6] = uint8_t(now >> 8); row.be[7] = uint8_t(now);
+        PutLe32(&row.le, 4, now);
+      }
+      a.insert(a.end(), row.be.begin(), row.be.end()); b.insert(b.end(), row.le.begin(), row.le.end());
+      da.insert(da.end(), row.data_be.begin(), row.data_be.end()); db.insert(db.end(), row.data_le.begin(), row.data_le.end());
+    }
+    nw[leaf] = std::move(a); nw[leaf + 10] = std::move(b); nw[leaf + 1] = std::move(da); nw[leaf + 11] = std::move(db);
+  }
+  // Part 8 "RTI" (the on-screen reversal prompt per move, sub_824D6C78 / sub_826093B8): 8-byte head (magic, LE count), 32-byte rows
+  // sorted by move and kind. A move without a row shows no prompt.
+  {
+    std::vector<std::pair<uint32_t, Bytes>> parts15;
+    std::vector<WWE13PacGroupData> g15;
+    if (!ReadWWE13PacGroups(wwe15_m3_pac, &g15, &detail)) return Fail(error, "WWE 2K15 m3.pac could not be read: " + detail);
+    for (const auto& g : g15)
+      for (const auto& e : g.entries)
+        if (parts15.empty() && TrimName(e.name) == "PRM" && !Leaves(e.data, &parts15, "WWE 2K15 m3.pac PRM", error)) return false;
+    const Bytes* own = Find(outer, 8);
+    const Bytes* theirs = Find(parts15, 8);
+    const auto rti = [](const Bytes& b) { return b.size() >= 8 && b[0] == 'R' && b[1] == 'T' && b[2] == 'I' && 8 + size_t(Le16(b, 4)) * 32 <= b.size(); };
+    if (own && theirs) {
+      Bytes o8, t8;
+      if (!Unz(*own, &o8, &detail) || !Unz(*theirs, &t8, &detail) || !rti(o8) || !rti(t8))
+        return Fail(error, "The reversal prompt table (part 8) could not be read. " + detail);
+      std::map<uint32_t, Bytes> rows;  // id << 16 | kind
+      const auto take = [&](const Bytes& b, bool all) {
+        for (size_t k = 0; k < Le16(b, 4); ++k) {
+          const size_t at = 8 + k * 32;
+          if (all || todo.count(Le16(b, at))) rows.emplace(uint32_t(Le16(b, at)) << 16 | Le16(b, at + 2), Bytes(b.begin() + at, b.begin() + at + 32));
+        }
+      };
+      take(o8, true);
+      const size_t before = rows.size();
+      take(t8, false);
+      rep.rows_added[8] = rows.size() - before;
+      Bytes out8(o8.begin(), o8.begin() + 8);
+      out8[4] = uint8_t(rows.size()); out8[5] = uint8_t(rows.size() >> 8);
+      for (const auto& [key, row] : rows) { (void)key; out8.insert(out8.end(), row.begin(), row.end()); }
+      for (auto& [k, v] : outer)
+        if (k == 8) v = v.size() >= 4 && v[0] == 'B' && v[1] == 'P' && v[2] == 'E' ? StoreWWE13BpeLiteral(out8) : out8;
+    }
+  }
 
   std::vector<std::pair<uint32_t, Bytes>> items;
   for (const auto& [k, v] : inner) items.emplace_back(k, nw.count(k) ? StoreWWE13BpeLiteral(nw[k]) : v);
@@ -821,6 +900,18 @@ struct Planner {
 
 }  // namespace
 
+void AddWWE15PlayableRow(const WWE15Bytes& r, WWE15MoveFacts* facts) {
+  if (!facts || r.size() != 1276 || Le16(r, 576) == 255) return;
+  if (facts->filled14.size() != 262) facts->filled14.assign(262, 0);
+  ++facts->playable_rows14;
+  for (size_t s = 0; s < 262; ++s) {
+    const uint16_t m = Le16(r, 4 + 2 * s);
+    if (!m) continue;
+    facts->playable14.insert(m);
+    ++facts->filled14[s];
+  }
+}
+
 bool PlanWWE15Moves(uint32_t source_id, const WWE15Bytes& pro15, const WWE15Bytes& donor_pro14,
                     const WWE15MoveFacts& facts, const WWE15MoveRules& rules, WWE15MovePlan* plan,
                     std::string* error) {
@@ -876,6 +967,17 @@ bool PlanWWE15Moves(uint32_t source_id, const WWE15Bytes& pro15, const WWE15Byte
     for (const auto& [s, v] : set->second) {
       if (s >= 262) return Fail(error, who + ": stall rule slot " + std::to_string(s) + " is out of range.");
       out[s] = pick(v, dvals[s], std::to_string(s), nullptr);
+    }
+  // #195 (as for WWE '13 imports): a slot nearly every playable 2K14 row fills (>= 90 %) must not end up empty - an empty
+  // move slot softlocks both wrestlers when the game picks it (Kane '97-99 side ground grapple). Use the donor's move.
+  if (facts.filled14.size() == 262 && facts.playable_rows14 > 0)
+    for (size_t s = 3; s < 262; ++s) {
+      if (out[s] || facts.filled14[s] * 10 < facts.playable_rows14 * 9) continue;
+      const uint16_t dv = dvals[s];
+      if (!dv || !(facts.base14.count(dv) || facts.playable14.count(dv))) continue;
+      notes.push_back("empty slot " + std::to_string(s) + " (" + std::to_string(vals[s]) + ") -> " + std::to_string(dv) +
+                      " (donor slot; an empty slot softlocks)");
+      out[s] = dv;
     }
   // chain: next motions of ported moves that 2K14 cannot load come along
   std::set<uint16_t> have = facts.base14;

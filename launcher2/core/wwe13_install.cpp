@@ -48,6 +48,16 @@ void RenameRetry(const fs::path& from, const fs::path& to, std::error_code& ec) 
     std::this_thread::sleep_for(std::chrono::milliseconds(100));
   }
 }
+// The same wait for a delete: the Mods page reads the undo record every frame (UI thread) while Undo runs, and Windows
+// refuses to delete an open file (owner laptop 11-26: "undo record could not be removed", every Undo rolled back).
+void RemoveRetry(const fs::path& path, std::error_code& ec) {
+  for (int attempt = 0;; ++attempt) {
+    ec.clear();
+    fs::remove(path, ec);
+    if (!ec || attempt >= 30) return;
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+  }
+}
 constexpr const char* kHostPackOld = "745BEE31BC19100A3EE21606E089EC25F739099C54";
 constexpr const char* kContentRoot = "userdata/0000000000000000/545408B2/00000002/";
 constexpr const char* kHeaderRoot = "userdata/0000000000000000/545408B2/Headers/00000002/";
@@ -330,9 +340,12 @@ bool RestoreOriginal(const fs::path& set, const FileRecord& record, const fs::pa
 
 bool ReadManifest(const Paths& paths, Manifest* manifest, bool* found, std::string* error) {
   *found = false;
-  std::ifstream pointer(CurrentPointer(paths), std::ios::binary);
-  if (!pointer) return true;
-  std::getline(pointer, manifest->id);
+  {
+    // Closed straight after the one line: Undo deletes this file, and Windows cannot delete it while it is open.
+    std::ifstream pointer(CurrentPointer(paths), std::ios::binary);
+    if (!pointer) return true;
+    std::getline(pointer, manifest->id);
+  }
   if (manifest->id.empty() || !std::all_of(manifest->id.begin(), manifest->id.end(), [](char c) {
         return (c >= '0' && c <= '9') || c == '-';
       })) {
@@ -908,9 +921,9 @@ Result ApplyWWE13StagedFiles(const Paths& launcher_paths, const fs::path& game_f
 Result UndoWWE13Import(const Paths& launcher_paths, const fs::path& game_folder,
                        const ProgressFn& progress, CancelFlag& cancel) {
   if (std::string(g_backup_area) == "wwe13-import" && HasWWE13ArenaImport(launcher_paths))
-    return Failure("Undo the imported WWE '13 arenas first: they changed some of the same game files.");
+    return Failure("Remove the WWE '13 arenas first (Mods > Arenas): they changed some of the same game files.");
   if (std::string(g_backup_area) == "wwe13-import" && HasWWE15Import(launcher_paths))
-    return Failure("Undo the WWE 2K15 import first: its wrestlers were added to the WWE '13 import's add-on folder.");
+    return Failure("Remove the WWE 2K15 wrestlers first (Mods > Import wrestlers): its wrestlers were added to the WWE '13 import's add-on folder.");
   if (GameProcessRunning(launcher_paths)) return Failure("Close WWE 2K14 before importing or undoing wrestlers.");
   Manifest manifest;
   bool found = false;
@@ -941,7 +954,7 @@ Result UndoWWE13Import(const Paths& launcher_paths, const fs::path& game_folder,
   if (error.empty() && cancel.load(std::memory_order_relaxed)) error = LayerName() + " undo cancelled.";
   if (error.empty()) {
     std::error_code ec;
-    fs::remove(CurrentPointer(launcher_paths), ec);
+    RemoveRetry(CurrentPointer(launcher_paths), ec);
     if (ec) error = "The " + LayerName() + " undo record could not be removed.";
   }
   if (!error.empty()) {
@@ -981,15 +994,25 @@ Result RunWWE13Import(const Paths& launcher_paths, const fs::path& game_folder,
     return RunWWE13ImportOnce(launcher_paths, game_folder, scan, selected_source_ids, progress, cancel, summary);
   // the cheap WWE '13 checks first, so nothing is undone for an import that cannot start
   if (HasWWE13ArenaImport(launcher_paths))
-    return Failure("Undo the imported WWE '13 arenas first: they changed some of the same game files.");
+    return Failure("Remove the WWE '13 arenas first (Mods > Arenas): they changed some of the same game files.");
   if (GameProcessRunning(launcher_paths)) return Failure("Close WWE 2K14 before importing wrestlers.");
   if (!scan.error.empty()) return Failure(scan.error);
   if (!scan.base_found) return Failure("WWE '13 base game files are required. Choose the folder containing your WWE '13 disc image (.iso) or the extracted game files and try again.");
   if (selected_source_ids.empty()) return Failure("Choose at least one available wrestler to import.");
   WWE15ImportRecord record;
   if (!ReadWWE15ImportRecord(launcher_paths, &record))
-    return Failure("Undo the WWE 2K15 import first, then import from WWE '13, then import from WWE 2K15 again (this WWE 2K15 "
+    return Failure("Remove the WWE 2K15 wrestlers first (Mods > Import wrestlers), then import from WWE '13, then import from WWE 2K15 again (this WWE 2K15 "
                    "import was made by an older launcher, which did not note which wrestlers it brought). Nothing has been changed.");
+  std::vector<std::string> retired15;  // #151 review: parked 2K15 wrestlers are left out, not a failure after Undo
+  {
+    std::vector<WWE15ImportPort> recipes;
+    std::string error;
+    if (!ReadWWE15ImportRecipes(launcher_paths.exe_dir / "data" / "wwe2k15-ports.tsv", &recipes, &error)) return Failure(error);
+    retired15 = DropRetiredWWE15Ids(recipes, &record.source_ids);
+    if (record.source_ids.empty())
+      return Failure("Remove the WWE 2K15 wrestlers first (Mods > Import wrestlers) (its wrestlers can no longer be imported), then import from WWE '13. "
+                     "Nothing has been changed.");
+  }
   if (progress) progress(0, 1, "Checking your WWE 2K15 files…");
   const WWE15ImportScan scan15 = ScanWWE15Import(launcher_paths, record.source);
   std::string missing;
@@ -1000,7 +1023,7 @@ Result RunWWE13Import(const Paths& launcher_paths, const fs::path& game_folder,
   if (!scan15.error.empty() || !missing.empty())
     return Failure("Your WWE 2K15 wrestlers have to be taken out and put back for this import, but WWE 2K15 is no longer at " +
                    internal::PathToUtf8(record.source) + (missing.empty() ? "" : " (" + missing + " is missing)") +
-                   ". Put it back there, or Undo the WWE 2K15 import yourself first. Nothing has been changed.");
+                   ". Put it back there, or remove the WWE 2K15 wrestlers first. Nothing has been changed.");
   const Result taken_out = UndoWWE15Import(launcher_paths, game_folder, progress, cancel);
   if (!taken_out.ok) return taken_out;
 
@@ -1020,6 +1043,7 @@ Result RunWWE13Import(const Paths& launcher_paths, const fs::path& game_folder,
     return Failure("The WWE '13 wrestlers were imported, but your WWE 2K15 wrestlers could not be put back: " + returned.error +
                    " Use Import from WWE 2K15 again.");
   if (summary) summary->lines.push_back("Your " + std::to_string(back.imported_wrestlers) + " WWE 2K15 wrestlers were put back.");
+  if (summary) for (const std::string& line : retired15) summary->lines.push_back("Left out: " + line + ".");
   return Result::Ok();
 }
 
@@ -1028,9 +1052,9 @@ Result RunWWE13ImportOnce(const Paths& launcher_paths, const fs::path& game_fold
                           const WWE13ImportScan& scan, const std::vector<uint32_t>& selected_source_ids,
                           const ProgressFn& progress, CancelFlag& cancel, WWE13ImportSummary* summary) {
   if (HasWWE13ArenaImport(launcher_paths))
-    return Failure("Undo the imported WWE '13 arenas first: they changed some of the same game files.");
+    return Failure("Remove the WWE '13 arenas first (Mods > Arenas): they changed some of the same game files.");
   if (HasWWE15Import(launcher_paths))
-    return Failure("Undo the WWE 2K15 import first, then import from WWE '13, then import from WWE 2K15 again: the WWE '13 import "
+    return Failure("Remove the WWE 2K15 wrestlers first (Mods > Import wrestlers), then import from WWE '13, then import from WWE 2K15 again: the WWE '13 import "
                    "rebuilds the add-on folder's portrait, celebration and catalog files for its own wrestlers and would drop "
                    "the WWE 2K15 wrestlers from them.");
   if (summary) *summary = {};
@@ -1386,7 +1410,7 @@ Result ApplyWWE13ArenaStagedFiles(const Paths& launcher_paths, const fs::path& g
                                   const fs::path& staged_files, const ProgressFn& progress, CancelFlag& cancel) {
   BackupAreaScope scope(kArenaBackupArea);
   if (HasWWE13Import(launcher_paths))
-    return Failure("Undo the imported WWE '13 arenas before importing arenas again.");
+    return Failure("Remove the WWE '13 arenas first (Mods > Arenas), then import them again.");
   return ApplyWWE13StagedFiles(launcher_paths, game_folder, staged_files, progress, cancel, nullptr);
 }
 
@@ -1412,17 +1436,17 @@ constexpr const char* kWWE15BackupArea = "wwe15-import";
 Result ApplyWWE15StagedFiles(const Paths& launcher_paths, const fs::path& game_folder, const fs::path& staged_files,
                              const ProgressFn& progress, CancelFlag& cancel, const std::vector<std::string>& removal_keys) {
   if (HasWWE13ArenaImport(launcher_paths))
-    return Failure("Undo the imported WWE '13 arenas first: they changed some of the same game files.");
+    return Failure("Remove the WWE '13 arenas first (Mods > Arenas): they changed some of the same game files.");
   BackupAreaScope scope(kWWE15BackupArea);
   if (HasWWE13Import(launcher_paths))
-    return Failure("Undo the WWE 2K15 import before importing WWE 2K15 wrestlers again.");
+    return Failure("Remove the WWE 2K15 wrestlers first (Mods > Import wrestlers), then import them again.");
   return ApplyWWE13StagedFiles(launcher_paths, game_folder, staged_files, progress, cancel, nullptr, removal_keys);
 }
 
 Result UndoWWE15Import(const Paths& launcher_paths, const fs::path& game_folder, const ProgressFn& progress,
                        CancelFlag& cancel) {
   if (HasWWE13ArenaImport(launcher_paths))
-    return Failure("Undo the imported WWE '13 arenas first: they changed some of the same game files.");
+    return Failure("Remove the WWE '13 arenas first (Mods > Arenas): they changed some of the same game files.");
   BackupAreaScope scope(kWWE15BackupArea);
   if (!HasWWE13Import(launcher_paths)) return Failure("There is no WWE 2K15 import to undo.");
   return UndoWWE13Import(launcher_paths, game_folder, progress, cancel);
@@ -1688,6 +1712,42 @@ bool CollectImportOriginals(const Paths& launcher_paths, std::map<std::string, I
     }
   }
   return true;
+}
+
+namespace {
+// A later step failed after earlier layers were already taken off: say what is gone, then why the rest stopped.
+Result AfterRemoved(Result result, const std::string& removed) {
+  if (!result.ok && !removed.empty())
+    result.error = "The " + removed + " were removed, but the rest stopped: " + result.error;
+  return result;
+}
+}  // namespace
+
+Result RemoveWWE13ImportWithLayers(const Paths& launcher_paths, const fs::path& game_folder, const ProgressFn& progress,
+                                   CancelFlag& cancel) {
+  std::string removed;
+  if (HasWWE13ArenaImport(launcher_paths)) {
+    Result result = UndoWWE13ArenaImport(launcher_paths, game_folder, progress, cancel);
+    if (!result.ok) return result;
+    removed = "WWE '13 arenas";
+  }
+  if (HasWWE15Import(launcher_paths)) {
+    Result result = UndoWWE15Import(launcher_paths, game_folder, progress, cancel);
+    if (!result.ok) return AfterRemoved(result, removed);
+    removed = removed.empty() ? "WWE 2K15 wrestlers" : "WWE '13 arenas and the WWE 2K15 wrestlers";
+  }
+  return AfterRemoved(UndoWWE13Import(launcher_paths, game_folder, progress, cancel), removed);
+}
+
+Result RemoveWWE15ImportWithLayers(const Paths& launcher_paths, const fs::path& game_folder, const ProgressFn& progress,
+                                   CancelFlag& cancel) {
+  std::string removed;
+  if (HasWWE13ArenaImport(launcher_paths)) {
+    Result result = UndoWWE13ArenaImport(launcher_paths, game_folder, progress, cancel);
+    if (!result.ok) return result;
+    removed = "WWE '13 arenas";
+  }
+  return AfterRemoved(UndoWWE15Import(launcher_paths, game_folder, progress, cancel), removed);
 }
 
 }  // namespace wwe2k14::launcher

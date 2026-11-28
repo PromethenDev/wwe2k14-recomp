@@ -382,6 +382,41 @@ int main() {
       error.clear();
     }
 
+    {  // #195: a move slot the WWE '13 row leaves empty (Kane '97-99, slot 18) is filled when every playable 2K14 row has one.
+      WWE13RowsInput gap = row_input;
+      PutLe16(&gap.source13_pro[50], 18 * 2, 0);
+      PutLe16(&gap.source13_pro[50], 40 * 2, 0);
+      Bytes template_row = ProRow(300, 1276);  // a non-playable 2K14 row with 0 there makes 0 an allowed value
+      PutLe16(&template_row, 576, 255);
+      PutLe16(&template_row, 18 * 2, 0);
+      PutLe16(&template_row, 40 * 2, 0);
+      gap.game14_pro[300] = template_row;
+      std::vector<WWE13ConvertedRows> gap_rows;
+      Check(ConvertWWE13Rows(row_ports, gap, row_options, &gap_rows, &error), "#195 gap conversion failed");
+      Check(ReadLe16(gap_rows[0].pro, 18 * 2) == ReadLe16(gap.game14_pro[266], 18 * 2) &&
+                ReadLe16(gap_rows[0].pro, 40 * 2) == ReadLe16(gap.game14_pro[266], 40 * 2),
+            "#195 an empty move slot was not filled with the slot's own playable move");
+      // The own move is not played by any playable row -> the most common playable move in that slot.
+      PutLe16(&gap.game14_pro[266], 18 * 2, 0);
+      PutLe16(&gap.game14_pro[266], 576, 255);
+      std::vector<WWE13ConvertedRows> common_rows;
+      Check(ConvertWWE13Rows(row_ports, gap, row_options, &common_rows, &error), "#195 common-move conversion failed");
+      // Every fixture row has its own move there (each used once), so the tie goes to the lowest move id.
+      uint16_t expected = 0xFFFF;
+      for (const auto& [id, row] : gap.game14_pro)
+        if (ReadLe16(row, 576) != 255 && ReadLe16(row, 18 * 2) != 0)
+          expected = std::min<uint16_t>(expected, ReadLe16(row, 18 * 2));
+      Check(ReadLe16(common_rows[0].pro, 18 * 2) == expected,
+            "#195 an empty move slot without an own move was not filled with the most common playable move");
+      // A slot most playable rows leave empty stays empty.
+      WWE13RowsInput sparse = gap;
+      for (auto& [id, row] : sparse.game14_pro) PutLe16(&row, 18 * 2, 0);
+      std::vector<WWE13ConvertedRows> sparse_rows;
+      Check(ConvertWWE13Rows(row_ports, sparse, row_options, &sparse_rows, &error), "#195 sparse conversion failed");
+      Check(ReadLe16(sparse_rows[0].pro, 18 * 2) == 0, "#195 a slot playable rows leave empty was filled");
+      error.clear();
+    }
+
     row_options.own_attire_codes = false;
     std::vector<WWE13ConvertedRows> donor_code_rows;
     Check(ConvertWWE13Rows(row_ports, row_input, row_options, &donor_code_rows, &error),

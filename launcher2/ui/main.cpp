@@ -469,6 +469,25 @@ struct AppState {
   std::map<uint32_t, float> mod_theme_levels;  // 0 on the slider = this setting = WWE 2K14's level
   bool mods_list_popout = false;
   bool mods_list_popout_requested = false;
+  // Owner 11-27: the Mods page is three boxes (Import wrestlers, Gameplay, Arenas); each opens its own view.
+  int mods_view = 0;            // 0 the three boxes, 1 Import wrestlers, 2 Gameplay, 3 Arenas
+  int mods_remove_confirm = 0;  // a Remove waiting for Yes: 1 WWE '13 wrestlers, 2 WWE 2K15 wrestlers, 3 WWE '13 arenas, 4 one arena
+  uint32_t mods_remove_arena = 0;            // 4: the arena number to remove (owner 11-28: Remove on each arena)
+  std::string mods_remove_arena_name;
+  uint32_t wwe13_remove_arena_after_scan = 0;  // that removal waits for the WWE '13 search (it imports the others again)
+  bool wwe13_arenas_after_scan = false;  // Arenas box: the WWE '13 search runs first, then the arena list opens
+  bool wwe13_import_reopen = false;      // that search found nothing: open the WWE '13 window to choose a folder
+  bool troubleshoot_to_report = false;   // footer link / crash pop-up: open Troubleshooting at Report a problem
+  // What is imported, read from the undo records at most every 2 s and when a job ends, never while one runs (review 11-27:
+  // the Mods and Troubleshooting pages read the records every frame; on Windows an open record cannot be deleted).
+  struct ImportFlags {
+    bool have13 = false, arenas13 = false, have15 = false, outdated15 = false;
+    uint64_t read_at = 0;
+    bool job_was_active = false;
+  } import_flags;
+  // Mods > Arenas: the imported arenas (number + name), read again when an import job ends or the arenas come or go.
+  std::vector<WWE13ImportedArena> mod_arenas;
+  bool mod_arenas_stale = true;
   WWE13ImportScan wwe13_import_scan;
   bool wwe13_import_open = false;
   bool wwe13_import_requested = false;  // Import tab card button: the picker opens at page level
@@ -604,7 +623,7 @@ void SetMinimumWindowSize(const AppState& app) {
 const std::array<std::pair<Tab, const char*>, 8> kTabs{{
     {Tab::Play, "Play"}, {Tab::Settings, "Settings"}, {Tab::Controls, "Controls"},
     {Tab::GameFiles, "Game files"}, {Tab::Saves, "Saves"}, {Tab::CreationSuite, "Creation Suite"}, {Tab::Mods, "Mods (beta)"},
-    {Tab::BugReports, "Bug Reports"},
+    {Tab::BugReports, "Troubleshooting"},
 }};
 
 std::string PathUtf8(const fs::path& path) {
@@ -795,6 +814,8 @@ void PollJob(AppState& app) {
   if (!finished) return;
   if (app.job.thread.joinable()) app.job.thread.join();
   app.job.active.store(false);
+  app.mod_arenas_stale = true;  // any job (import, remove, another game folder) can change the imported arena list
+  if (!result.ok) app.wwe13_remove_arena_after_scan = 0;  // review 11-28: a failed search must not remove an arena later
   PerfLog("job end: ok=%d %s", result.ok ? 1 : 0, result.ok ? "" : result.error.c_str());
   app.update_job = false;
   if (result.unknown) {
@@ -2188,6 +2209,9 @@ void StartFindInstallationImports(AppState& app) {
   });
 }
 
+void StartWWE13ArenaList(AppState& app);
+void StartRemoveOneWWE13Arena(AppState& app, uint32_t arena);
+
 void StartWWE13ImportScan(AppState& app, const fs::path& selected_folder = {}) {
   if (app.job.active.load()) return;
   app.wwe13_import_open = true;
@@ -2202,6 +2226,33 @@ void StartWWE13ImportScan(AppState& app, const fs::path& selected_folder = {}) {
                         app.wwe13_import_scan = std::move(scan);
                         app.wwe13_import_loading = false;
                         app.wwe13_import_scan_done = true;
+                        // One arena's Remove (owner 11-28) needed the WWE '13 files: go on, or let the player pick a folder.
+                        if (app.wwe13_remove_arena_after_scan) {
+                          const uint32_t arena = app.wwe13_remove_arena_after_scan;
+                          app.wwe13_remove_arena_after_scan = 0;
+                          if (app.wwe13_import_scan.base_found) {
+                            app.wwe13_import_open = false;
+                            StartRemoveOneWWE13Arena(app, arena);
+                          } else if (!app.wwe13_import_scan.cancelled) {
+                            app.wwe13_import_reopen = true;
+                            SetBanner(app, "Removing one arena puts the others back from your WWE '13 files. Choose WWE '13's folder or "
+                                           "disc image, then press Remove again.");
+                          } else {
+                            app.wwe13_import_open = false;
+                          }
+                        }
+                        // Arenas box (owner 11-27): straight on to the arena list, or the WWE '13 window to pick a folder.
+                        if (app.wwe13_arenas_after_scan) {
+                          app.wwe13_arenas_after_scan = false;
+                          if (app.wwe13_import_scan.base_found) {
+                            app.wwe13_import_open = false;
+                            StartWWE13ArenaList(app);
+                          } else if (!app.wwe13_import_scan.cancelled) {  // Stop pressed: nothing opens
+                            app.wwe13_import_reopen = true;
+                          } else {
+                            app.wwe13_import_open = false;
+                          }
+                        }
                       }};
   });
 }
@@ -2327,9 +2378,15 @@ void StartRefreshWWE15Import(AppState& app) {
     return JobOutcome{result, [&app, summary = std::move(summary)] {
                         app.mods_loaded_for = Tab::Play;
                         std::string message = "Updated " + std::to_string(summary.imported_wrestlers) + " WWE 2K15 wrestlers.";
+                        // #202 review: a wrestler the new import could not bring back is named, as after Import.
+                        if (!summary.skipped.empty()) {
+                          message += " Left out " + std::to_string(summary.skipped.size()) + ":";
+                          for (const std::string& line : summary.skipped) message += " " + line;
+                        }
+                        for (const std::string& line : summary.skipped) PerfLog("wwe15 update skipped: %s", line.c_str());
                         for (const std::string& line : summary.lines)
                           if (line.rfind("No WWE 2K15 theme", 0) == 0 || line.rfind("No WWE 2K15 titantron", 0) == 0) message += " " + line;
-                        SetBanner(app, std::move(message), true);
+                        SetBanner(app, std::move(message), summary.skipped.empty());
                       }};
   });
 }
@@ -2347,6 +2404,43 @@ void StartUndoWWE15Import(AppState& app) {
     return JobOutcome{result, [&app] {
                         app.mods_loaded_for = Tab::Play;
                         SetBanner(app, "The WWE 2K15 import was undone and original files were restored.", true);
+                      }};
+  });
+}
+
+// Owner 11-27: Remove on the WWE '13 wrestlers box takes off what sits on top of them first, top layer first (the
+// WWE '13 arenas, then the WWE 2K15 wrestlers), so the player never meets "undo X first" (RemoveWWE13ImportWithLayers).
+void StartRemoveWWE13Wrestlers(AppState& app) {
+  if (app.job.active.load()) return;
+  if (GameProcessRunning(app.paths)) {
+    SetBanner(app, "Close WWE 2K14 before removing the WWE '13 wrestlers.");
+    return;
+  }
+  const Paths paths = app.paths;
+  const fs::path game_folder = ActiveGameFolder(app);
+  BeginJob(app, "Restoring original files…", [&app, paths, game_folder](const ProgressFn& progress, CancelFlag& cancel) {
+    const Result result = RemoveWWE13ImportWithLayers(paths, game_folder, progress, cancel);
+    return JobOutcome{result, [&app] {
+                        app.mods_loaded_for = Tab::Play;
+                        SetBanner(app, "The WWE '13 wrestlers were removed and the original game files are back.", true);
+                      }};
+  });
+}
+
+// The WWE 2K15 card's Remove: the WWE '13 arenas first when they are in (review 11-27), then the WWE 2K15 wrestlers.
+void StartRemoveWWE15Wrestlers(AppState& app) {
+  if (app.job.active.load()) return;
+  if (GameProcessRunning(app.paths)) {
+    SetBanner(app, "Close WWE 2K14 before removing the WWE 2K15 wrestlers.");
+    return;
+  }
+  const Paths paths = app.paths;
+  const fs::path game_folder = ActiveGameFolder(app);
+  BeginJob(app, "Restoring original files…", [&app, paths, game_folder](const ProgressFn& progress, CancelFlag& cancel) {
+    const Result result = RemoveWWE15ImportWithLayers(paths, game_folder, progress, cancel);
+    return JobOutcome{result, [&app] {
+                        app.mods_loaded_for = Tab::Play;
+                        SetBanner(app, "The WWE 2K15 wrestlers were removed and the original game files are back.", true);
                       }};
   });
 }
@@ -2424,6 +2518,44 @@ void StartWWE13ArenaImport(AppState& app) {
                         app.mods_loaded_for = Tab::Play;
                         SetBanner(app, "Imported " + std::to_string(count) +
                                            " WWE '13 arenas. In Select Arena they are at the end of the WrestleMania page.", true);
+                      }};
+  });
+}
+
+// Owner 11-28: Remove on one arena. The arenas are one undo set, so the launcher takes them off and imports the others again
+// onto the same numbers; that needs the WWE '13 files, found first by the usual search.
+void StartRemoveOneWWE13Arena(AppState& app, uint32_t arena) {
+  if (app.job.active.load()) return;
+  if (GameProcessRunning(app.paths)) {
+    SetBanner(app, "Close WWE 2K14 before removing an arena.");
+    return;
+  }
+  // The last arena needs no WWE '13 files: nothing goes back.
+  if (!app.wwe13_import_scan.base_found && app.mod_arenas.size() > 1) {
+    app.wwe13_remove_arena_after_scan = arena;
+    StartWWE13ImportScan(app);
+    app.wwe13_import_open = false;  // no WWE '13 window unless the search finds nothing
+    return;
+  }
+  const Paths paths = app.paths;
+  const fs::path game_folder = ActiveGameFolder(app);
+  const fs::path wwe13_base = app.wwe13_import_scan.base_folder;
+  std::string name = app.mods_remove_arena_name.empty() ? "arena " + std::to_string(arena) : app.mods_remove_arena_name;
+  BeginJob(app, "Removing " + name + "…", [&app, paths, game_folder, wwe13_base, arena, name](const ProgressFn& progress,
+                                                                                           CancelFlag& cancel) {
+    fs::path converter = paths.exe_dir / "wwe2k14-bink-convert";
+#ifdef _WIN32
+    converter += ".exe";
+#endif
+    std::error_code converter_error;
+    if (!fs::is_regular_file(converter, converter_error) || converter_error) converter.clear();
+    std::vector<std::string> notes;
+    const Result result = RemoveOneWWE13Arena(paths, game_folder, wwe13_base, arena, converter, progress, cancel, &notes);
+    return JobOutcome{result, [&app, name, notes] {
+                        app.mods_loaded_for = Tab::Play;
+                        std::string text = "Removed " + name + ". The other arenas stay where they were.";
+                        for (const std::string& note : notes) text += " " + note;
+                        SetBanner(app, text, notes.empty());
                       }};
   });
 }
@@ -3110,6 +3242,30 @@ void DrawOneDriveWarning(const AppState& app) {
   ImGui::Spacing();
 }
 
+void DrawTitleUpdateDataWarning(const AppState& app) {
+  if (!app.game_files.update_data_missing) return;
+  ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0.23f, 0.15f, 0.07f, 1.0f));
+  ImGui::PushStyleColor(ImGuiCol_Border, ImVec4(0.48f, 0.31f, 0.12f, 1.0f));
+  ImGui::PushStyleVar(ImGuiStyleVar_ChildRounding, 0.0f);
+  ImGui::PushStyleVar(ImGuiStyleVar_ChildBorderSize, S(app, 1.0f));
+  ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, S(app, 14.0f, 9.0f));
+  ImGui::BeginChild("title-update-data-warning", ImVec2(0.0f, S(app, 78.0f)), true,
+                    ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
+  ImGui::PushFont(app.fonts.barlow_semibold);
+  ImGui::TextColored(ImVec4(1.0f, 0.72f, 0.32f, 1.0f), "Title update data is missing");
+  ImGui::PopFont();
+  ImGui::PushFont(app.fonts.barlow_small);
+  ImGui::PushStyleColor(ImGuiCol_Text, kSecondary);
+  ImGui::TextWrapped("Your game folder has the title update, but its data file m3_patch.pac is missing. "
+                     "Matches with DLC can stop with a disc read error. Install the title update again.");
+  ImGui::PopStyleColor();
+  ImGui::PopFont();
+  ImGui::EndChild();
+  ImGui::PopStyleVar(3);
+  ImGui::PopStyleColor(2);
+  ImGui::Spacing();
+}
+
 void DrawLaunchWarning(AppState& app) {
   if (app.launch_warning_pending) {
     ImGui::OpenPopup("WWE 2K14 PC Recompiled##startup-warning");
@@ -3542,9 +3698,13 @@ void DrawModWrestlers(AppState& app) {
       app.mods_list_popout = false;
       ImGui::CloseCurrentPopup();
     }
-  } else if (LoggedButton("Pop out list", S(app, 150.0f, 34.0f))) {
-    app.mods_list_popout = true;
-    app.mods_list_popout_requested = true;
+  } else {
+    ImGui::BeginDisabled(app.job.active.load());  // a job's own window may open when it ends (review 11-27)
+    if (LoggedButton("Pop out list", S(app, 150.0f, 34.0f))) {
+      app.mods_list_popout = true;
+      app.mods_list_popout_requested = true;
+    }
+    ImGui::EndDisabled();
   }
   ImGui::Spacing();
 
@@ -3562,7 +3722,8 @@ void DrawModWrestlers(AppState& app) {
   if (ImGui::BeginTable("mods-wrestlers", 2,
                         ImGuiTableFlags_RowBg | ImGuiTableFlags_BordersInnerH | ImGuiTableFlags_SizingStretchProp |
                             ImGuiTableFlags_ScrollY,
-                        ImVec2(0.0f, ImGui::GetContentRegionAvail().y - S(app, app.job.active.load() ? 112.0f : 6.0f)))) {
+                        // At least ten rows: under the Import wrestlers cards the page scrolls to show them.
+                        ImVec2(0.0f, std::max(S(app, 340.0f), ImGui::GetContentRegionAvail().y - S(app, app.job.active.load() ? 112.0f : 6.0f))))) {
     ImGui::TableSetupScrollFreeze(0, 1);
     ImGui::TableSetupColumn("NAME", ImGuiTableColumnFlags_WidthStretch);
     ImGui::TableSetupColumn("LIST", ImGuiTableColumnFlags_WidthFixed, S(app, 110.0f));
@@ -3595,78 +3756,310 @@ void DrawModWrestlers(AppState& app) {
   DrawModEditPopup(app);
 }
 
-// One card per game on the Import tab: what is in, the import button, and the undo buttons.
-void DrawImportCard(AppState& app, const char* id, const char* title, size_t wrestlers, const char* about,
-                    const std::function<void()>& extra) {
-  ImGui::PushStyleColor(ImGuiCol_ChildBg, kPanel);
-  ImGui::BeginChild(id, ImVec2(0.0f, S(app, 200.0f)), ImGuiChildFlags_Borders, ImGuiWindowFlags_NoScrollbar);
+const AppState::ImportFlags& CurrentImportFlags(AppState& app) {
+  AppState::ImportFlags& f = app.import_flags;
+  const bool active = app.job.active.load();
+  const bool job_ended = f.job_was_active && !active;
+  f.job_was_active = active;
+  if (!active && (job_ended || f.read_at == 0 || SDL_GetTicks() - f.read_at > 2000)) {
+    f.have13 = HasWWE13Import(app.paths);
+    const bool arenas13 = HasWWE13ArenaImport(app.paths);
+    if (job_ended || arenas13 != f.arenas13) app.mod_arenas_stale = true;
+    f.arenas13 = arenas13;
+    f.have15 = HasWWE15Import(app.paths);
+    f.outdated15 = f.have15 && WWE15ImportOutdated(app.paths);
+    f.read_at = SDL_GetTicks();
+  }
+  return f;
+}
+
+// ------------------------------------------------------------------------------------------- Mods page (owner 11-27)
+// Three boxes like the home screen: Import wrestlers (WWE '13, WWE 2K15), Gameplay, Arenas. Each opens its own view;
+// < BACK goes back to the boxes. Statuses are read live from the install records, so a finished job shows at once.
+void StartRemoveWWE13Wrestlers(AppState& app);
+void StartRemoveWWE15Wrestlers(AppState& app);
+void StartUndoWWE13ArenaImport(AppState& app);
+void StartRefreshWWE15Import(AppState& app);
+
+// The image fills the box (cropped to its shape, centred), unlike DrawTileImage which fits it inside.
+void DrawTileImageCover(const AppState& app, size_t index, ImVec2 pos, ImVec2 size) {
+  SDL_Texture* texture = app.tile_textures[index];
+  const ImVec2 image = app.tile_texture_sizes[index];
+  if (!texture || image.x <= 0.0f || image.y <= 0.0f || size.x <= 0.0f || size.y <= 0.0f) return;
+  const float box = size.x / size.y, pic = image.x / image.y;
+  ImVec2 uv0(0.0f, 0.0f), uv1(1.0f, 1.0f);
+  if (pic > box) {  // wider picture: crop the sides
+    const float keep = box / pic;
+    uv0.x = (1.0f - keep) * 0.5f;
+    uv1.x = 1.0f - uv0.x;
+  } else {  // taller picture: crop top and bottom, keeping a little more of the top (faces, lights)
+    const float keep = pic / box;
+    uv0.y = (1.0f - keep) * 0.35f;
+    uv1.y = uv0.y + keep;
+  }
+  ImGui::GetWindowDrawList()->AddImage(static_cast<ImTextureID>(reinterpret_cast<intptr_t>(texture)), pos,
+                                       ImVec2(pos.x + size.x, pos.y + size.y), uv0, uv1);
+}
+
+struct ModStatus {
+  const char* text;
+  ImVec4 color;
+};
+constexpr ImVec4 kWarnText = Rgba(232, 163, 61);
+ModStatus ImportedStatus(bool in, bool outdated = false) {
+  if (!in) return {"NOT IMPORTED", kMuted};
+  return outdated ? ModStatus{"UPDATE READY", kWarnText} : ModStatus{"IMPORTED", kSuccess};
+}
+
+// One of the three boxes on the Mods page: picture, dark fade, status line, big title, one line under it.
+void DrawModsBox(AppState& app, const char* id, ImVec2 size, size_t image, const char* title, const char* hint,
+                 ModStatus status, int view) {
+  const ImVec2 pos = ImGui::GetCursorScreenPos();
+  if (MainEventTheme::Tile(id, size, false)) {
+    app.mods_view = view;
+    app.banner.clear();
+  }
+  DrawTileImageCover(app, image, pos, size);
+  ImDrawList* d = ImGui::GetWindowDrawList();
+  const ImVec2 end(pos.x + size.x, pos.y + size.y);
+  // Fade the lower part to near black so the words read on any picture.
+  d->AddRectFilledMultiColor(ImVec2(pos.x, pos.y + size.y * 0.35f), end, IM_COL32(10, 10, 12, 0), IM_COL32(10, 10, 12, 0),
+                             IM_COL32(10, 10, 12, 240), IM_COL32(10, 10, 12, 240));
+  if (ImGui::IsItemHovered() || ImGui::IsItemFocused())
+    d->AddRect(pos, end, ImGui::GetColorU32(ImGui::IsItemFocused() ? kText : kAccent), 0.0f, 0, S(app, 2.0f));
+  const float pad = S(app, 22.0f);
+  ImFont* small = app.fonts.barlow_small;
+  const float title_px = S(app, 30.0f);
+  const float hint_y = end.y - pad - small->LegacySize;
+  const float title_y = hint_y - S(app, 6.0f) - title_px;
+  const float status_y = title_y - S(app, 6.0f) - small->LegacySize;
+  d->AddText(app.fonts.barlow_semibold, small->LegacySize, ImVec2(pos.x + pad, status_y), ImGui::GetColorU32(status.color),
+             status.text);
+  d->AddText(app.fonts.oswald_bold, title_px, ImVec2(pos.x + pad, title_y), ImGui::GetColorU32(kText), title);
+  d->AddText(small, small->LegacySize, ImVec2(pos.x + pad, hint_y), ImGui::GetColorU32(kSecondary), hint);
+}
+
+// A card in the Import wrestlers / Arenas views: big name, status, what is in, then the buttons.
+void DrawModCard(AppState& app, const char* id, const char* title, ModStatus status, const std::string& about,
+                 float height, const std::function<void()>& buttons) {
+  ImGui::PushStyleColor(ImGuiCol_ChildBg, kRaised);
+  ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, S(app, 22.0f, 18.0f));
+  ImGui::BeginChild(id, ImVec2(0.0f, height), ImGuiChildFlags_Borders | ImGuiChildFlags_AlwaysUseWindowPadding,
+                    ImGuiWindowFlags_NoScrollbar);
+  ImGui::PopStyleVar();
   ImGui::PopStyleColor();
-  ImGui::PushFont(app.fonts.oswald_semibold);
+  ImGui::PushFont(app.fonts.oswald_bold, S(app, 28.0f));
   ImGui::TextUnformatted(title);
   ImGui::PopFont();
-  if (wrestlers)
-    ImGui::TextColored(kAccent, "%zu wrestler%s imported", wrestlers, wrestlers == 1 ? "" : "s");
-  else
-    ImGui::TextColored(kMuted, "Nothing imported yet");
-  DrawSecondaryWrapped(app, about, kSecondary);
+  ImGui::PushFont(app.fonts.barlow_semibold);
+  ImGui::TextColored(status.color, "%s", status.text);
+  ImGui::PopFont();
   ImGui::Spacing();
-  extra();
+  DrawSecondaryWrapped(app, about.c_str(), kSecondary);
+  // Buttons sit at the bottom of the card.
+  const float button_h = S(app, 40.0f);
+  const float bottom = ImGui::GetWindowHeight() - S(app, 18.0f) - button_h;
+  if (ImGui::GetCursorPosY() < bottom) ImGui::SetCursorPosY(bottom);
+  buttons();
   ImGui::EndChild();
 }
 
-void DrawModImports(AppState& app) {
+bool QuietButton(const AppState& app, const char* label, ImVec2 size) {
+  ImGui::PushStyleColor(ImGuiCol_Button, kHover);
+  const bool clicked = LoggedButton(label, size);
+  ImGui::PopStyleColor();
+  return clicked;
+}
+
+void DrawModsHome(AppState& app, bool have13, bool have15, bool outdated15, bool arenas13) {
+  const float gap = S(app, 14.0f);
+  const float width = (ImGui::GetContentRegionAvail().x - 2.0f * gap) / 3.0f;
+  const float height = std::max(S(app, 200.0f), ImGui::GetContentRegionAvail().y - S(app, 8.0f));
+  const ImVec2 size(width, height);
+  const ModStatus wrestlers = !(have13 || have15) ? ImportedStatus(false) : ImportedStatus(true, outdated15);
+  const int on = int(app.settings.hiac_weapon_wheel) + int(app.settings.unlock_all) + int(app.settings.imports_in_grid);
+  const std::string gameplay_status = on ? std::to_string(on) + (on == 1 ? " OPTION ON" : " OPTIONS ON") : "ALL OFF";
+  DrawModsBox(app, "##mods-box-wrestlers", size, 0, "IMPORT WRESTLERS", "From WWE '13 and WWE 2K15", wrestlers, 1);
+  ImGui::SameLine(0.0f, gap);
+  DrawModsBox(app, "##mods-box-gameplay", size, 1, "GAMEPLAY", "Weapon wheel, unlock everything and more",
+              {gameplay_status.c_str(), on ? kSuccess : kMuted}, 2);
+  ImGui::SameLine(0.0f, gap);
+  DrawModsBox(app, "##mods-box-arenas", size, 6, "ARENAS", "WWE '13 arenas", ImportedStatus(arenas13), 3);
+}
+
+void DrawModsWrestlersView(AppState& app, bool have13, bool have15, bool outdated15, bool arenas13) {
   size_t from13 = 0, from15 = 0;
   for (const ModWrestler& w : app.mod_wrestlers) {
     if (w.game == "WWE '13") ++from13;
     else if (w.game == "WWE 2K15") ++from15;
   }
   const bool busy = app.job.active.load();
-  const bool have13 = HasWWE13Import(app.paths), arenas13 = HasWWE13ArenaImport(app.paths), have15 = HasWWE15Import(app.paths);
-  const bool outdated15 = have15 && WWE15ImportOutdated(app.paths);
-  if (ImGui::BeginTable("mods-import-cards", 2, ImGuiTableFlags_SizingStretchSame)) {
+  DrawSecondaryWrapped(app, "Pick a game. The launcher finds its files by itself; if it cannot, you choose the folder or disc image.",
+                       kSecondary);
+  ImGui::Spacing();
+  const float card_h = S(app, 210.0f);
+  if (ImGui::BeginTable("mods-wrestler-cards", 2, ImGuiTableFlags_SizingStretchSame)) {
     ImGui::TableNextColumn();
-    DrawImportCard(app, "import-card-13", "WWE '13", from13,
-                   arenas13 ? "Wrestlers and arenas from your WWE '13 files. Arenas are imported."
-                            : "Wrestlers and arenas from your WWE '13 files.",
-                   [&] {
-                     const float half = (ImGui::GetContentRegionAvail().x - ImGui::GetStyle().ItemSpacing.x) * 0.5f;
-                     ImGui::BeginDisabled(busy);
-                     if (AccentButton(app, "Import from WWE '13", ImVec2(-1.0f, S(app, 40.0f))))
-                       app.wwe13_import_requested = true;
-                     if (have13 && LoggedButton("Undo wrestlers##undo13", ImVec2(arenas13 ? half : -1.0f, S(app, 34.0f))))
-                       StartUndoWWE13Import(app);
-                     if (arenas13) {
-                       if (have13) ImGui::SameLine();
-                       if (LoggedButton("Undo arenas##undo13a", ImVec2(have13 ? half : -1.0f, S(app, 34.0f))))
-                         StartUndoWWE13ArenaImport(app);
-                     }
-                     ImGui::EndDisabled();
-                   });
+    DrawModCard(app, "mods-card-13", "WWE '13", ImportedStatus(have13),
+                have13 ? std::to_string(from13) + " wrestlers imported, with their moves, entrances and themes."
+                       : "Bring over the WWE '13 roster: wrestlers, moves, entrances and themes.",
+                card_h, [&] {
+                  ImGui::BeginDisabled(busy);
+                  const ImVec2 button(S(app, 170.0f), S(app, 40.0f));
+                  if (!have13 ? AccentButton(app, "Import##mods13", button) : QuietButton(app, "Import more##mods13", button))
+                    app.wwe13_import_requested = true;
+                  if (have13) {
+                    ImGui::SameLine(0.0f, S(app, 10.0f));
+                    if (QuietButton(app, "Remove##mods13", S(app, 120.0f, 40.0f))) app.mods_remove_confirm = 1;
+                  }
+                  ImGui::EndDisabled();
+                });
     ImGui::TableNextColumn();
-    DrawImportCard(app, "import-card-15", "WWE 2K15", from15,
-                   "Wrestlers from your WWE 2K15 files, with their own themes and ring-announcer names.", [&] {
-                     ImGui::BeginDisabled(busy);
-                     // Once in, the picker only says "already imported": the card offers Undo instead.
-                     if (!have15 && AccentButton(app, "Import from WWE 2K15", ImVec2(-1.0f, S(app, 40.0f))))
-                       app.wwe15_import_requested = true;
-                     if (have15 && outdated15) {
-                       // GitHub #155: imports made with an older launcher keep a stand-in titantron (and, before 1.6.1,
-                       // a borrowed theme) until they are imported again.
-                       DrawSecondaryWrapped(app, "These wrestlers were imported with an older launcher. Update them to get "
-                                                 "their own WWE 2K15 titantrons, themes and ring-announcer names.");
-                       if (AccentButton(app, "Update wrestlers##refresh15", ImVec2(-1.0f, S(app, 40.0f))))
-                         StartRefreshWWE15Import(app);
-                     }
-                     if (have15 && LoggedButton("Undo wrestlers##undo15", ImVec2(-1.0f, S(app, 34.0f)))) StartUndoWWE15Import(app);
-                     ImGui::EndDisabled();
-                   });
+    DrawModCard(app, "mods-card-15", "WWE 2K15", ImportedStatus(have15, outdated15),
+                !have15 ? "Bring over the WWE 2K15 roster, with their own themes and ring-announcer names."
+                : outdated15 ? std::to_string(from15) + " wrestlers imported with an older launcher. Update them to get "
+                               "their own WWE 2K15 moves, titantrons, themes and ring-announcer names." +
+                               std::string(arenas13 ? " To update, first remove the WWE '13 arenas (Mods > Arenas); "
+                                                      "import them again afterwards." : "")
+                             : std::to_string(from15) + " wrestlers imported, with their own moves, themes and entrances.",
+                card_h, [&] {
+                  ImGui::BeginDisabled(busy);
+                  const ImVec2 button(S(app, 170.0f), S(app, 40.0f));
+                  if (!have15) {
+                    if (AccentButton(app, "Import##mods15", button)) app.wwe15_import_requested = true;
+                  } else if (outdated15) {
+                    ImGui::BeginDisabled(arenas13);  // the update refuses while arenas are in; the card says why
+                    if (AccentButton(app, "Update##mods15", button)) StartRefreshWWE15Import(app);
+                    ImGui::EndDisabled();
+                  }
+                  if (have15) {
+                    if (outdated15) ImGui::SameLine(0.0f, S(app, 10.0f));
+                    if (QuietButton(app, "Remove##mods15", S(app, 120.0f, 40.0f))) app.mods_remove_confirm = 2;
+                  }
+                  ImGui::EndDisabled();
+                });
     ImGui::EndTable();
   }
+  if (!app.mod_wrestlers.empty()) {
+    DrawSettingsSectionHeading(app, ("Your imported wrestlers (" + std::to_string(app.mod_wrestlers.size()) + ")").c_str(),
+                               "Edit a wrestler's theme volume, or choose who is in the game.");
+    DrawModWrestlers(app);
+  }
+}
+
+void DrawModsArenasView(AppState& app, bool have13, bool arenas13) {
+  const bool busy = app.job.active.load();
+  std::string about = arenas13
+      ? "Imported. In Select Arena they are at the end of the WrestleMania page. Known issues: no titantron on the big screen."
+      : "Adds the WWE '13 arenas WWE 2K14 does not have (up to 25, including the Attitude Era arenas); you choose which. "
+        "In Select Arena they are at the end of the WrestleMania page.";
+  if (!arenas13 && !have13)
+    about += " Import the WWE '13 wrestlers first: while arenas are in, wrestlers cannot be added.";
+  DrawModCard(app, "mods-card-arenas", "WWE '13 ARENAS", ImportedStatus(arenas13), about, S(app, arenas13 ? 176.0f : 210.0f), [&] {
+    ImGui::BeginDisabled(busy);
+    if (!arenas13) {
+      if (AccentButton(app, "Import arenas##modsarenas", S(app, 190.0f, 40.0f))) {
+        app.wwe13_arenas_after_scan = true;
+        StartWWE13ImportScan(app);
+        app.wwe13_import_open = false;  // no WWE '13 window unless the search finds nothing
+      }
+    } else if (QuietButton(app, "Remove all##modsarenas", S(app, 140.0f, 40.0f))) {
+      app.mods_remove_confirm = 3;
+    }
+    ImGui::EndDisabled();
+  });
+  // Owner 11-28: which arenas are in, by name, in a list that scrolls (25 at most).
+  if (!arenas13) return;
+  if (app.mod_arenas_stale && !busy) {
+    app.mod_arenas = ReadWWE13ImportedArenas(app.paths, ActiveGameFolder(app));
+    app.mod_arenas_stale = false;
+  }
+  if (app.mod_arenas.empty()) return;
+  DrawSettingsSectionHeading(app, ("Your imported arenas (" + std::to_string(app.mod_arenas.size()) + ")").c_str(),
+                             nullptr);
+  if (ImGui::BeginTable("mods-arenas", 3,
+                        ImGuiTableFlags_RowBg | ImGuiTableFlags_BordersInnerH | ImGuiTableFlags_ScrollY,
+                        ImVec2(0.0f, std::max(S(app, 120.0f), ImGui::GetContentRegionAvail().y - S(app, busy ? 112.0f : 6.0f))))) {
+    ImGui::TableSetupScrollFreeze(0, 1);
+    ImGui::TableSetupColumn("Arena", ImGuiTableColumnFlags_WidthStretch);
+    ImGui::TableSetupColumn("Number", ImGuiTableColumnFlags_WidthFixed, S(app, 110.0f));
+    ImGui::TableSetupColumn("", ImGuiTableColumnFlags_WidthFixed, S(app, 110.0f));
+    ImGui::TableHeadersRow();
+    for (const WWE13ImportedArena& arena : app.mod_arenas) {
+      ImGui::PushID(static_cast<int>(arena.arena));
+      ImGui::TableNextRow(ImGuiTableRowFlags_None, S(app, 34.0f));
+      ImGui::TableNextColumn();
+      ImGui::AlignTextToFramePadding();
+      ImGui::TextUnformatted(arena.name.c_str());
+      ImGui::TableNextColumn();
+      ImGui::AlignTextToFramePadding();
+      ImGui::TextColored(kSecondary, "Arena %u", arena.arena);
+      ImGui::TableNextColumn();
+      ImGui::BeginDisabled(busy);
+      if (QuietButton(app, "Remove##arena-row", S(app, 100.0f, 30.0f))) {
+        app.mods_remove_arena = arena.arena;
+        app.mods_remove_arena_name = arena.name;
+        app.mods_remove_confirm = 4;
+      }
+      ImGui::EndDisabled();
+      ImGui::PopID();
+    }
+    ImGui::EndTable();
+  }
+}
+
+// Remove asks first and says what else goes with it.
+void DrawModsRemoveConfirm(AppState& app) {
+  if (app.mods_remove_confirm != 0 && !ImGui::IsPopupOpen("Remove?##mods-remove")) ImGui::OpenPopup("Remove?##mods-remove");
+  ImGui::SetNextWindowSize(S(app, 540.0f, 0.0f), ImGuiCond_Appearing);
+  ImGui::PushStyleColor(ImGuiCol_PopupBg, ImVec4(kPanel.x, kPanel.y, kPanel.z, 1.0f));
+  const bool open = ImGui::BeginPopupModal("Remove?##mods-remove", nullptr,
+                                           ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoResize |
+                                               ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_AlwaysAutoResize);
+  ImGui::PopStyleColor();
+  if (!open) return;
+  const int which = app.mods_remove_confirm;
+  const AppState::ImportFlags& flags = CurrentImportFlags(app);
+  const bool arenas = flags.arenas13, from15 = flags.have15;
+  const std::string one_title = "REMOVE " + app.mods_remove_arena_name + "?";
+  const char* title = which == 1 ? "REMOVE THE WWE '13 WRESTLERS?" : which == 2 ? "REMOVE THE WWE 2K15 WRESTLERS?"
+                      : which == 4 ? one_title.c_str() : "REMOVE THE WWE '13 ARENAS?";
+  std::string body = "The launcher puts the original game files back.";
+  if (which == 4)
+    body = app.mod_arenas.size() > 1
+        ? "The launcher takes this arena out and puts your other imported arenas back on the same arena numbers, from your "
+          "WWE '13 files. This can take a few minutes; keep the launcher open."
+        : "This is your only imported arena: the launcher puts the original game files back.";
+  if (which == 1 && (arenas || from15))
+    body = std::string("First it takes off ") +
+           (arenas && from15 ? "the WWE '13 arenas and the WWE 2K15 wrestlers" : arenas ? "the WWE '13 arenas" : "the WWE 2K15 wrestlers") +
+           ", because they sit on top of these, then puts the original game files back.";
+  if (which == 2 && arenas)
+    body = "First it takes off the WWE '13 arenas, because they sit on top of these, then puts the original game files back.";
+  ImGui::PushFont(app.fonts.oswald_bold, S(app, 24.0f));
+  ImGui::TextUnformatted(title);
+  ImGui::PopFont();
   ImGui::Spacing();
-  DrawSecondaryWrapped(app,
-                       "Import from either game in any order. Undo puts WWE 2K14's own files back. Changes apply the next "
-                       "time you press Play.",
-                       kMuted);
+  ImGui::PushTextWrapPos(S(app, 500.0f));
+  ImGui::TextUnformatted(body.c_str());
+  ImGui::TextColored(kSecondary, "Your saves stay. You can import again any time.");
+  ImGui::PopTextWrapPos();
+  ImGui::Spacing();
+  ImGui::Spacing();
+  if (QuietButton(app, "Keep##mods-remove", S(app, 120.0f, 40.0f))) {
+    app.mods_remove_confirm = 0;
+    ImGui::CloseCurrentPopup();
+  }
+  ImGui::SameLine(0.0f, S(app, 10.0f));
+  if (AccentButton(app, "Remove##mods-remove-yes", S(app, 140.0f, 40.0f))) {
+    app.mods_remove_confirm = 0;
+    ImGui::CloseCurrentPopup();
+    if (which == 1) StartRemoveWWE13Wrestlers(app);
+    else if (which == 2) StartRemoveWWE15Wrestlers(app);
+    else if (which == 3) StartUndoWWE13ArenaImport(app);
+    else if (which == 4) StartRemoveOneWWE13Arena(app, app.mods_remove_arena);
+  }
+  ImGui::EndPopup();
 }
 
 void DrawSettingsCheckbox(AppState& app, const char* label, bool* value, const char* hint,
@@ -3675,7 +4068,7 @@ void DrawSettingsCheckbox(AppState& app, const char* label, bool* value, const c
 void DrawModGameplayBody(AppState& app);
 // Scrolls inside its own box so the Mods tab bar above keeps its width (no page scrollbar).
 void DrawModGameplay(AppState& app) {
-  ImGui::BeginChild("mods-gameplay", ImVec2(0.0f, ImGui::GetContentRegionAvail().y - S(app, app.job.active.load() ? 112.0f : 6.0f)));
+  ImGui::BeginChild("mods-gameplay", ImVec2(0.0f, ImGui::GetContentRegionAvail().y - S(app, 6.0f)));
   DrawModGameplayBody(app);
   ImGui::EndChild();
 }
@@ -3894,7 +4287,7 @@ void DrawWWE13ImportPicker(AppState& app) {
   }
   ImGui::EndDisabled();
   ImGui::EndDisabled();
-  DrawSecondaryWrapped(app, "Original files are backed up and can be restored with Undo WWE '13 import.", kSecondary);
+  DrawSecondaryWrapped(app, "Original files are backed up and can be put back with Remove on the WWE '13 card.", kSecondary);
   ImGui::Separator();
   {
     const bool arenas_in = HasWWE13ArenaImport(app.paths);
@@ -3910,11 +4303,11 @@ void DrawWWE13ImportPicker(AppState& app) {
     }
     ImGui::EndDisabled();
     DrawSecondaryWrapped(app, arenas_in
-                                  ? "The WWE '13 arenas are already imported. Undo them on the Mods page (Import tab) to import again."
+                                  ? "The WWE '13 arenas are already imported. Remove them in Mods > Arenas to import again."
                                   : "Experimental: adds the WWE '13 arenas WWE 2K14 does not have (up to 25, including the "
                                     "Attitude Era arenas); you choose which. Known issues: no titantron on the big screen, and "
                                     "wrestlers can walk through the ramp. Import wrestlers first: while arenas are imported, wrestlers cannot be "
-                                    "imported or undone. Undo WWE '13 arenas restores the original files.",
+                                    "imported or removed. Remove in Mods > Arenas puts the original files back.",
                          kSecondary);
   }
   if (app.wwe13_import_scan.search_limit_reached)
@@ -3940,7 +4333,7 @@ void DrawWWE13ArenaPicker(AppState& app) {
   ImGui::PopFont();
   DrawSecondaryWrapped(app, "Experimental. Known issues: no titantron on the arena's big screen, and wrestlers can walk "
                             "through the entrance ramp. Tick the arenas you want. In Select Arena they are at the end of the WrestleMania page. "
-                            "Undo arenas on the Mods page (Import tab) restores the original files.", kSecondary);
+                            "Remove in Mods > Arenas puts the original files back.", kSecondary);
   ImGui::Spacing();
   std::vector<const WWE13ArenaItem*> available;
   size_t missing = 0;
@@ -4021,8 +4414,8 @@ void DrawWWE15ImportPicker(AppState& app) {
                        "only reads it.",
                        kSecondary);
   const bool have_15 = HasWWE15Import(app.paths), have_arenas = HasWWE13ArenaImport(app.paths);
-  if (have_15) DrawSecondaryWrapped(app, "WWE 2K15 wrestlers are already imported. To change the list, use Undo wrestlers on the WWE 2K15 card (Mods page, Import tab), then import again.", kDanger);
-  if (have_arenas) DrawSecondaryWrapped(app, "Undo the WWE '13 arenas first (they change some of the same files), then import them again afterwards.", kDanger);
+  if (have_15) DrawSecondaryWrapped(app, "WWE 2K15 wrestlers are already imported. To change the list, use Remove on the WWE 2K15 card (Mods > Import wrestlers), then import again.", kDanger);
+  if (have_arenas) DrawSecondaryWrapped(app, "Remove the WWE '13 arenas first in Mods > Arenas (they change some of the same files), then import them again afterwards.", kDanger);
   ImGui::Spacing();
   if (app.wwe15_import_loading) {
     uint64_t folders = 0;
@@ -4082,7 +4475,7 @@ void DrawWWE15ImportPicker(AppState& app) {
                        "Before importing: play WWE 2K14 once and save, so a save file exists. Choose everyone you want in one "
                        "go: to add more later, undo this import and import again with the longer list. Wrestlers also in the "
                        "WWE '13 import stay separate (marked '15). For now they use their stand-in's entrance music and a "
-                       "stand-in titantron. Undo WWE 2K15 import restores the original files.",
+                       "stand-in titantron. Remove on the WWE 2K15 card puts the original files back.",
                        kSecondary);
   ImGui::Spacing();
   ImGui::BeginDisabled(app.job.active.load());
@@ -4090,7 +4483,7 @@ void DrawWWE15ImportPicker(AppState& app) {
   ImGui::EndDisabled();
   if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
     ImGui::SetTooltip("Updates the attires of 47 wrestlers WWE 2K14 already has (The Rock, Seth Rollins, Big Show ...)\n"
-                      "to their WWE 2K15 versions. Undo WWE 2K15 import puts the originals back.");
+                      "to their WWE 2K15 versions. Remove on the WWE 2K15 card puts the originals back.");
   ImGui::Spacing();
   if (app.wwe15_import_choose_pending && !app.job.active.load()) {
     app.wwe15_import_choose_pending = false;
@@ -4179,51 +4572,44 @@ void DrawMods(AppState& app) {
     ImGui::PopStyleColor(2);
     ImGui::Spacing();
   }
-  // Owner 11-18: Mods on/off. Off = the game starts from its original files with separate saves; imports stay installed.
-  DrawSettingsCheckbox(app, "Use mods", &app.settings.mods_enabled,
-                       "Off: the original game with its own separate saves. Your imports stay installed for when you switch back.",
-                       [&app] { SaveSettings(app); });
-  if (!app.settings.mods_enabled) {
-    DrawSecondaryWrapped(app, "Mods are off: the next Play starts the original game. The settings below are kept for later.");
-    ImGui::Spacing();
-  }
-  // Owner 11-16: tidier page. The import buttons used to share one crowded row above the tabs; now each game has its own
-  // card on the Import tab, and the page is three tabs: Wrestlers, Import, Gameplay.
-  struct Section {
-    std::string label;
-    void (*draw)(AppState&);
-    bool present;
-  };
-  const std::array<Section, 3> sections{{
-      {"Wrestlers (" + std::to_string(app.mod_wrestlers.size()) + ")", DrawModWrestlers, !app.mod_wrestlers.empty()},
-      {"Import", DrawModImports, true},
-      {"Gameplay", DrawModGameplay, true}}};
-  static size_t selected = [] {
-#if !defined(WWE2K14_LAUNCHER_NO_TEST_TOOLS)
-    if (const char* v = std::getenv("WWE2K14_TEST_MODS_SECTION"); v && *v >= '0' && *v <= '2') return size_t(*v - '0');
-#endif
-    return size_t{0};
-  }();
-  size_t shown = 0;
-  for (const Section& section : sections) shown += section.present;
-  if (selected >= sections.size() || !sections[selected].present) {
-    selected = 0;
-    while (!sections[selected].present) ++selected;
-  }
+  // A job that ended (import, update, remove; also one that failed half way) may have changed what is installed:
+  // read the wrestler list again.
   {
-    const float width = (ImGui::GetContentRegionAvail().x - static_cast<float>(shown - 1) * ImGui::GetStyle().ItemSpacing.x) /
-                        static_cast<float>(shown);
-    bool first = true;
-    for (size_t i = 0; i < sections.size(); ++i) {
-      if (!sections[i].present) continue;
-      if (!first) ImGui::SameLine();
-      first = false;
-      DrawSegment(app, sections[i].label.c_str(), selected == i, width, [i] { selected = i; });
-    }
+    static bool was_busy = false;
+    const bool busy_now = app.job.active.load();
+    if (was_busy && !busy_now) app.mods_loaded_for = Tab::Play;
+    was_busy = busy_now;
+  }
+  const AppState::ImportFlags& flags = CurrentImportFlags(app);
+  const bool have13 = flags.have13, arenas13 = flags.arenas13, have15 = flags.have15, outdated15 = flags.outdated15;
+  // Progress and Stop at the top (review 11-27): the Import wrestlers view is taller than the window.
+  if (app.job.active.load()) {
+    DrawProgress(app);
     ImGui::Spacing();
   }
-  // One copy of the list at a time: its Edit window must open from the copy on top.
-  if (!app.mods_list_popout) sections[selected].draw(app);
+  if (app.mods_view == 0) {
+    // Owner 11-18: Mods on/off. Off = the game starts from its original files with separate saves; imports stay installed.
+    DrawSettingsCheckbox(app, "Use mods", &app.settings.mods_enabled,
+                         "Off: the original game with its own separate saves. Your imports stay installed for when you switch back.",
+                         [&app] { SaveSettings(app); });
+    if (!app.settings.mods_enabled)
+      DrawSecondaryWrapped(app, "Mods are off: the next Play starts the original game. Everything below is kept for later.");
+    ImGui::Spacing();
+  }
+  if (!app.mods_list_popout) {
+    switch (app.mods_view) {
+      case 1: DrawModsWrestlersView(app, have13, have15, outdated15, arenas13); break;
+      case 2: DrawModGameplay(app); break;
+      case 3: DrawModsArenasView(app, have13, arenas13); break;
+      default: DrawModsHome(app, have13, have15, outdated15, arenas13); break;
+    }
+  }
+  if (app.wwe13_import_reopen) {  // Arenas box: WWE '13 was not found, so the player picks its folder or disc image
+    app.wwe13_import_reopen = false;
+    app.wwe13_import_open = true;
+    ImGui::OpenPopup("Import from WWE '13##picker");
+  }
+  DrawModsRemoveConfirm(app);
   if (app.mods_list_popout) {
     if (app.mods_list_popout_requested) {
       ImGui::OpenPopup("Superstars##mods-popout");
@@ -4240,6 +4626,8 @@ void DrawMods(AppState& app) {
     if (shown_popup) {
       DrawModWrestlers(app);
       ImGui::EndPopup();
+    } else {
+      app.mods_list_popout = false;  // another window replaced it (review 11-27): show the page again
     }
   }
   if (app.wwe13_import_requested) {
@@ -4258,7 +4646,6 @@ void DrawMods(AppState& app) {
   DrawWWE13ImportPicker(app);
   DrawWWE13ArenaPicker(app);
   DrawWWE15ImportPicker(app);
-  DrawProgress(app);
 }
 
 void DrawSettingsCheckbox(AppState& app, const char* label, bool* value, const char* hint,
@@ -6557,6 +6944,7 @@ void DrawGameFiles(AppState& app) {
   ImGui::Spacing();
   DrawGameFilesRow(app, "Title update 1.0.3", update_hint, FileStateName(app.game_files.title_update),
                    FileStateColor(app.game_files.title_update), app.game_files.title_update == FileState::kFound);
+  DrawTitleUpdateDataWarning(app);
   ImGui::Spacing();
   ImGui::PushStyleColor(ImGuiCol_ChildBg, kPanel);
   ImGui::PushStyleVar(ImGuiStyleVar_ChildRounding, 0.0f);
@@ -7166,7 +7554,7 @@ void DrawFooter(AppState& app) {
     d->AddText(ImVec2(x, cy - ImGui::CalcTextSize(shift).y / 2.0f), ImGui::GetColorU32(kMuted), shift);
     ImGui::PopFont();
   }
-  const char* report_label = "Bug Reports";
+  const char* report_label = "Report a problem";
   const char* readme_label = "Read Me";
   const char* discord_label = "Join our Discord";
   const ImGuiStyle& style = ImGui::GetStyle();
@@ -7190,6 +7578,7 @@ void DrawFooter(AppState& app) {
   ImGui::SameLine();
   if (LinkButton(report_label)) {
     app.tab = Tab::BugReports;
+    app.troubleshoot_to_report = true;
     app.bug_page_loaded = false;  // re-read: a session may have ended since
     app.banner.clear();
   }
@@ -7270,7 +7659,7 @@ std::string SessionStartedText(const GameSession& session) {
   return iso.empty() ? PathUtf8(session.log.filename()) : FriendlyDate(iso);
 }
 
-void DrawBugReports(AppState& app) {
+void DrawBugReports(AppState& app, bool draw_progress = true) {
   if (!app.bug_page_loaded && app.initialized && !app.job.active.load()) StartLoadBugPage(app);
   ImGui::PushTextWrapPos(ImGui::GetContentRegionAvail().x);
   ImGui::TextUnformatted("Did the game crash or something look wrong? Send us a bug report so we can fix it:");
@@ -7379,7 +7768,149 @@ void DrawBugReports(AppState& app) {
   DrawSecondaryWrapped(app, "A report holds the game's log for that session, the launcher's logs and settings, and a "
                             "short summary of your PC (graphics card, system, memory). Nothing is sent until you "
                             "attach it yourself.");
-  DrawProgress(app);
+  if (draw_progress) DrawProgress(app);
+}
+
+// ---------------------------------------------------------------------------------------------- Troubleshooting page
+// Owner 11-27: replaces the Bug Reports page. A quick check of the usual causes (each with the button that fixes it),
+// common problems in plain words, then the bug report tools as before.
+void DrawRecommendedSettingsPopup(AppState& app);
+void StartRefreshWWE15Import(AppState& app);
+
+void DrawTroubleshootRow(AppState& app, bool ok, const char* title, const std::string& detail, const char* button,
+                         const std::function<void()>& action) {
+  ImGui::PushID(title);
+  ImGui::AlignTextToFramePadding();
+  DrawPill(app, ok ? " OK " : "CHECK", ok ? Rgba(52, 130, 92) : Rgba(170, 112, 40));
+  ImGui::SameLine(S(app, 86.0f));
+  ImGui::BeginGroup();
+  ImGui::PushFont(app.fonts.barlow_semibold);
+  ImGui::TextUnformatted(title);
+  ImGui::PopFont();
+  const float button_w = button ? S(app, 250.0f) : 0.0f;
+  ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + ImGui::GetContentRegionAvail().x - button_w - S(app, 16.0f));
+  ImGui::TextColored(kSecondary, "%s", detail.c_str());
+  ImGui::PopTextWrapPos();
+  ImGui::EndGroup();
+  if (button) {
+    ImGui::SameLine(ImGui::GetWindowContentRegionMax().x - button_w);
+    ImGui::BeginDisabled(app.job.active.load());
+    if (QuietButton(app, button, ImVec2(button_w, S(app, 36.0f)))) action();
+    ImGui::EndDisabled();
+  }
+  ImGui::Separator();
+  ImGui::PopID();
+}
+
+void DrawTroubleshooting(AppState& app) {
+  const Settings current = ActiveSettings(app);
+  const GameFilesStatus& files = app.game_files;
+  // Free space on the game's drive, read at most every few seconds.
+  static uint64_t free_bytes = 0;
+  static uint64_t read_at = 0;
+  if (SDL_GetTicks() - read_at > 3000 || read_at == 0) {
+    // The game's folder, or the launcher's when no game folder is set yet.
+    std::error_code error;
+    fs::space_info space = fs::space(ActiveGameFolder(app), error);
+    if (error) {
+      error.clear();
+      space = fs::space(app.paths.exe_dir, error);
+    }
+    free_bytes = error ? 0 : space.available;
+    read_at = SDL_GetTicks();
+  }
+  const AppState::ImportFlags& flags = CurrentImportFlags(app);
+  const bool have15 = flags.have15, outdated15 = flags.outdated15;
+  const bool any_import = flags.have13 || have15 || flags.arenas13;
+  const bool busy = app.job.active.load();
+  if (busy) {  // at the top: the page is taller than the window (review 11-27)
+    DrawProgress(app);
+    ImGui::Spacing();
+  }
+
+  DrawSecondaryWrapped(app, "Something not right? Start with the quick check: each problem it finds has a button that fixes it.",
+                       kSecondary);
+  DrawSettingsSectionHeading(app, "QUICK CHECK", nullptr);
+  DrawTroubleshootRow(app, files.ready(), "Game files",
+                      files.ready() ? "Found, with the title update." : "Not found or incomplete: the game cannot start yet.",
+                      files.ready() ? nullptr : "Open Game files", [&app] { app.tab = Tab::GameFiles; });
+  if (files.ready())
+    DrawTroubleshootRow(app, !files.update_data_missing, "Title update data",
+                        files.update_data_missing ? "Missing: some menus and moves can be wrong without it."
+                                                  : "Installed.",
+                        files.update_data_missing ? "Show me how" : nullptr, [&app] { app.tab = Tab::GameFiles; });
+  DrawTroubleshootRow(app, true, "DLC",
+                      std::to_string(files.dlc_installed) + " of " + std::to_string(files.dlc_known) + " packs found.",
+                      nullptr, {});
+  DrawTroubleshootRow(app, true, "Graphics",
+                      std::string("Using ") + RendererLabel(current) + ". This PC: " + CurrentRecommendation(app).reason + ".",
+                      "Use recommended settings", [&app] { RequestRecommendedSettings(app); });
+  const double free_gb = static_cast<double>(free_bytes) / (1024.0 * 1024.0 * 1024.0);
+  char space_text[96];
+  std::snprintf(space_text, sizeof space_text, "%.0f GB free on the drive.%s", free_gb,
+                free_gb < 5.0 ? " Imports and saves need about 5 GB." : "");
+  if (free_bytes > 0) DrawTroubleshootRow(app, free_gb >= 5.0, "Free space", space_text, nullptr, {});
+  const bool update_blocked = outdated15 && flags.arenas13;  // the update refuses while arenas are in
+  DrawTroubleshootRow(app, !outdated15, "Imports",
+                      update_blocked ? "Your WWE 2K15 wrestlers can get new fixes. Remove the WWE '13 arenas first "
+                                       "(Mods > Arenas), update, then import the arenas again."
+                      : outdated15 ? "Your WWE 2K15 wrestlers can get new fixes."
+                      : any_import ? (app.settings.mods_enabled ? "Up to date." : "Up to date. Mods are off, so the game starts without them.")
+                                   : "Nothing imported.",
+                      update_blocked ? "Open Mods" : outdated15 ? "Update now" : nullptr, [&app, update_blocked] {
+                        if (update_blocked) {
+                          app.tab = Tab::Mods;
+                          app.mods_view = 3;
+                        } else {
+                          StartRefreshWWE15Import(app);
+                        }
+                      });
+
+  DrawSettingsSectionHeading(app, "COMMON PROBLEMS", nullptr);
+  struct Problem {
+    const char* title;
+    const char* text;
+    const char* button;
+    std::function<void()> action;
+  };
+  const Problem problems[] = {
+      {"The game shows a black screen or closes when it starts",
+       "Most often the graphics settings. Use the recommended settings for your PC and press Play again. If it still "
+       "happens, check the game files, then make a bug report below.",
+       "Use recommended settings", [&app] { RequestRecommendedSettings(app); }},
+      {"Loading is slow",
+       "The first start after an update takes longer while the graphics are prepared. If every load stays slow, make a "
+       "bug report below so we can see why.",
+       nullptr, {}},
+      {"An imported wrestler or arena looks wrong",
+       "Imports are experimental. Update them on the Mods page if an update is offered, or remove and import them again.",
+       "Open Mods", [&app] { app.tab = Tab::Mods; app.mods_view = 1; }},
+      {"I want an older save back",
+       "The launcher keeps save backups. Pick one on the Saves page.",
+       "Open Saves", [&app] { app.tab = Tab::Saves; }},
+      {"The game crashed",
+       "Its bug report is already saved: find the game in Recent games below, then click Report on GitHub.",
+       nullptr, {}},
+  };
+  for (const Problem& problem : problems) {
+    ImGui::PushID(problem.title);
+    if (ImGui::CollapsingHeader(problem.title)) {
+      ImGui::Indent(S(app, 16.0f));
+      DrawSecondaryWrapped(app, problem.text, kSecondary);
+      if (problem.button && QuietButton(app, problem.button, S(app, 250.0f, 36.0f))) problem.action();
+      ImGui::Unindent(S(app, 16.0f));
+      ImGui::Spacing();
+    }
+    ImGui::PopID();
+  }
+
+  if (app.troubleshoot_to_report) {  // footer link / crash pop-up: the report tools at the top of the view
+    ImGui::SetScrollHereY(0.0f);
+    app.troubleshoot_to_report = false;
+  }
+  DrawSettingsSectionHeading(app, "REPORT A PROBLEM", nullptr);
+  DrawBugReports(app, false);
+  DrawRecommendedSettingsPopup(app);
 }
 
 // Shown once per crashed session: by the launcher the crash watcher opens, when a crash note arrives while the
@@ -7433,12 +7964,12 @@ void DrawCrashNotice(AppState& app) {
     ImGui::Spacing();
     if (!session.report.empty()) {
       ImGui::TextWrapped("We saved a bug report for you: %s", PathUtf8(session.report.filename()).c_str());
-      ImGui::TextWrapped("Please send it to us so we can fix it: open Bug Reports, click Report on GitHub, and drag "
+      ImGui::TextWrapped("Please send it to us so we can fix it: open Troubleshooting, click Report on GitHub, and drag "
                          "the report into your message.");
     } else {
       // V152 review (11-09): saving can fail (read-only folder, full disk); say so instead of promising a file.
       ImGui::TextWrapped("The bug report could not be saved automatically (the folder may be read-only or the disk "
-                         "full). Open Bug Reports and click Save Report on this game, then Report on GitHub.");
+                         "full). Open Troubleshooting and click Save Report on this game, then Report on GitHub.");
     }
     if (!app.crash_notice_detail.empty()) {
       ImGui::Spacing();
@@ -7446,13 +7977,14 @@ void DrawCrashNotice(AppState& app) {
     }
     ImGui::PopFont();
     ImGui::Spacing();
-    const float open_width = S(app, 200.0f);
+    const float open_width = S(app, 230.0f);
     const float close_width = S(app, 100.0f);
     ImGui::SetCursorPosX((ImGui::GetWindowWidth() - open_width - close_width - ImGui::GetStyle().ItemSpacing.x) *
                          0.5f);
-    if (AccentButton(app, "Open Bug Reports", ImVec2(open_width, S(app, 38.0f)))) {
+    if (AccentButton(app, "Open Troubleshooting", ImVec2(open_width, S(app, 38.0f)))) {
       app.crash_notice.reset();
       app.tab = Tab::BugReports;
+      app.troubleshoot_to_report = true;
       app.bug_page_loaded = false;
       app.banner.clear();
       ImGui::CloseCurrentPopup();
@@ -7485,7 +8017,8 @@ void DrawMain(AppState& app) {
   // B on a controller / Esc on the keyboard goes back to the home screen (not while typing or capturing a key).
   if (app.tab != Tab::Play && app.capture_index < 0 && !ImGui::GetIO().WantTextInput && !ImGui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopupId) &&
       (ImGui::IsKeyPressed(ImGuiKey_GamepadFaceRight, false) || ImGui::IsKeyPressed(ImGuiKey_Escape, false))) {
-    app.tab = Tab::Play;
+    if (app.tab == Tab::Mods && app.mods_view != 0) app.mods_view = 0;  // like < BACK: the three boxes first
+    else app.tab = Tab::Play;
     app.banner.clear();
   }
   ImGui::SetCursorPos(ImVec2(S(app, 48.0f), S(app, kHeaderHeight)));
@@ -7496,24 +8029,29 @@ void DrawMain(AppState& app) {
                            ImGui::GetIO().DisplaySize.y - S(app, kHeaderHeight) - S(app, 72.0f)),
                     ImGuiChildFlags_AlwaysUseWindowPadding, ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
   static const std::array<const char*, 8> page_titles{{
-      "PLAY", "SETTINGS", "CONTROLS", "GAME FILES", "SAVES", "CREATION SUITE", "MODS", "BUG REPORTS"}};
+      "PLAY", "SETTINGS", "CONTROLS", "GAME FILES", "SAVES", "CREATION SUITE", "MODS", "TROUBLESHOOTING"}};
   if (app.tab != Tab::Play) {
     ImGui::PushFont(app.fonts.oswald_semibold);
     if (LoggedButton("< BACK", S(app, 110.0f, 38.0f))) {
-      app.tab = Tab::Play;
+      // Inside a Mods box, BACK goes to the three boxes first (owner 11-27).
+      if (app.tab == Tab::Mods && app.mods_view != 0) app.mods_view = 0;
+      else app.tab = Tab::Play;
       app.banner.clear();
     }
     ImGui::PopFont();
     ImGui::SameLine(0, S(app, 18.0f));
     ImGui::PushFont(app.fonts.oswald_bold, S(app, 34.0f));
     ImGui::SetCursorPosY(ImGui::GetCursorPosY() - S(app, 4.0f));
-    ImGui::TextUnformatted(page_titles[static_cast<size_t>(app.tab)]);
+    static const std::array<const char*, 4> mods_titles{{"MODS", "MODS  \xE2\x80\xBA  IMPORT WRESTLERS",
+                                                         "MODS  \xE2\x80\xBA  GAMEPLAY", "MODS  \xE2\x80\xBA  ARENAS"}};
+    ImGui::TextUnformatted(app.tab == Tab::Mods ? mods_titles[static_cast<size_t>(std::clamp(app.mods_view, 0, 3))]
+                                                : page_titles[static_cast<size_t>(app.tab)]);
     ImGui::PopFont();
     ImGui::Spacing();
     static const std::array<std::pair<Tab, const char*>, 7> subpage_links{{
         {Tab::Settings, "Settings"}, {Tab::Controls, "Controls"}, {Tab::GameFiles, "Game files"},
         {Tab::Saves, "Saves"}, {Tab::CreationSuite, "Creation Suite"}, {Tab::Mods, "Mods (beta)"},
-        {Tab::BugReports, "Bug Reports"},
+        {Tab::BugReports, "Troubleshooting"},
     }};
     // Full-size buttons (owner 11-02: the small text links were too small); the current page is red. Seven buttons
     // share the row's width, so a narrow window (GitHub #115 player: 1131 px) does not cut off the last one.
@@ -7529,6 +8067,7 @@ void DrawMain(AppState& app) {
       const bool pressed = app.tab == tab ? AccentButton(app, button_id.c_str(), size) : LoggedButton(button_id.c_str(), size);
       if (pressed) {
         if (tab == Tab::BugReports && app.tab != Tab::BugReports) app.bug_page_loaded = false;
+        if (tab == Tab::Mods) app.mods_view = 0;  // the Mods button always shows the three boxes
         app.tab = tab;
         app.banner.clear();
       }
@@ -7543,7 +8082,10 @@ void DrawMain(AppState& app) {
   ImGui::BeginChild("active-page", ImVec2(0, std::max(footer_space, S(app, 100.0f))), false,
                     ImGuiWindowFlags_NoBackground);
   if (app.tab != Tab::Controls) app.capture_index = -1;  // leaving the page cancels a pending key capture
-  if (app.tab != Tab::Mods) app.mods_loaded_for = Tab::Play;
+  if (app.tab != Tab::Mods) {
+    app.mods_loaded_for = Tab::Play;
+    app.mods_view = 0;
+  }
   switch (app.tab) {
     case Tab::Play: DrawPlay(app); break;
     case Tab::Settings: DrawSettings(app); break;
@@ -7552,7 +8094,7 @@ void DrawMain(AppState& app) {
     case Tab::Saves: DrawSaves(app); break;
     case Tab::CreationSuite: DrawCreationSuite(app); break;
     case Tab::Mods: DrawMods(app); break;
-    case Tab::BugReports: DrawBugReports(app); break;
+    case Tab::BugReports: DrawTroubleshooting(app); break;
   }
   ImGui::EndChild();
   DrawLaunchWarning(app);
@@ -7645,7 +8187,7 @@ void SaveScreenshotFrame(AppState& app, const std::string& name) {
 
 void CaptureTab(AppState& app, Tab tab) {
   static const std::array<const char*, 8> names{{
-      "play", "settings", "controls", "game-files", "saves", "creation-suite", "mods", "bug-reports"}};
+      "play", "settings", "controls", "game-files", "saves", "creation-suite", "mods", "troubleshooting"}};
   static_assert(names.size() == kTabs.size());
   app.tab = tab;
   if (tab == Tab::BugReports) {  // the page normally reads in a job; the capture needs its rows now
@@ -7655,6 +8197,15 @@ void CaptureTab(AppState& app, Tab tab) {
   }
   DrawFrame(app); // Settle ImGui child layout before capture.
   SaveScreenshotFrame(app, std::string(names[static_cast<size_t>(tab)]) + ".png");
+  if (tab == Tab::Mods) {  // the three Mods boxes open views of their own (owner 11-27)
+    static const std::array<const char*, 3> views{{"mods-wrestlers", "mods-gameplay", "mods-arenas"}};
+    for (int view = 1; view <= 3; ++view) {
+      app.mods_view = view;
+      DrawFrame(app);
+      SaveScreenshotFrame(app, std::string(views[static_cast<size_t>(view - 1)]) + ".png");
+    }
+    app.mods_view = 0;
+  }
 }
 
 #if !defined(WWE2K14_LAUNCHER_NO_TEST_TOOLS)
@@ -7710,6 +8261,7 @@ bool CaptureModEditorScreenshot(AppState& app) {
   app.mod_editor_popup_requested = true;
   app.mods_loaded_for = Tab::Mods;
   app.tab = Tab::Mods;
+  app.mods_view = 1;  // the list (and its Edit window) is in the Import wrestlers view
   DrawFrame(app);
   SDL_RenderPresent(app.renderer);
   SaveScreenshotFrame(app, "mods-edit.png");

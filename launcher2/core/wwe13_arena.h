@@ -36,11 +36,15 @@ struct WWE13ArenaInput {
 
 struct WWE13ArenaOutput {
   std::map<std::string, WWE13ConvertBytes> files;  // game-relative path -> new bytes (new bg pacs included)
-  std::string arena_list;                           // "id tag" lines for WWE2K14_ARENA_LIST
+  std::string arena_list;                           // "id tag ramp" lines for WWE2K14_ARENA_LIST (ramp = record +31)
 };
 
 std::vector<std::string> WWE13ArenaGameFiles();
 std::vector<std::string> WWE13ArenaSourceFiles(const std::vector<WWE13ArenaPort>& ports);
+// GitHub #192/#144: the WWE '13 arena's ramp type (its record byte +31 in WWE '13 misc.pac: 1 = raised stage with a sloped
+// ramp, 0 = flat aisle), read from the '13 data 11-26 for every arena the import offers. The game takes the walk height from
+// this byte (2K14 record +31); the launcher writes it as the third column of arenas.txt.
+uint8_t WWE13ArenaRampType(uint32_t source_id);
 
 bool ConvertWWE13Arenas(const std::vector<WWE13ArenaPort>& ports, const WWE13ArenaInput& input,
                         WWE13ArenaOutput* output, std::string* error);

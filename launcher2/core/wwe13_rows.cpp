@@ -19,6 +19,9 @@ using Bytes = WWE13ConvertBytes;
 constexpr size_t kPro13Size = 1180;
 constexpr size_t kPro14Size = 1276;
 constexpr uint16_t kPlayableSentinel = 255;
+// Move slots of a 2K14 PRO row (u16 index, little-endian move ids), as ConvertPro writes them.
+constexpr size_t kFirstMoveSlot = 5;
+constexpr size_t kEndMoveSlot = 264;
 constexpr std::array<uint8_t, 6> kProPattern{0xB6, 0x4E, 0xAC, 0x26, 0x91, 0x1A};
 constexpr std::array<size_t, 6> kSetFields{576, 578, 586, 592, 594, 602};
 
@@ -72,6 +75,10 @@ struct ProMap {
   std::array<uint16_t, 638> template_row{};
   std::array<std::set<uint16_t>, 638> allowed_values;
   std::set<uint16_t> playable_moves;
+  // #195: per move slot (u16 index 5..263), how many playable 2K14 rows fill it and their most common move.
+  size_t playable_rows = 0;
+  std::array<size_t, 264> filled_rows{};
+  std::array<uint16_t, 264> common_move{};
 };
 
 bool LearnProMap(const WWE13RowsInput& input, ProMap* result, std::string* error) {
@@ -79,6 +86,7 @@ bool LearnProMap(const WWE13RowsInput& input, ProMap* result, std::string* error
   std::vector<uint32_t> shared;
   std::map<uint32_t, std::vector<uint16_t>> p13;
   std::map<uint32_t, std::vector<uint16_t>> p14;
+  std::array<std::map<uint16_t, size_t>, kEndMoveSlot> move_counts;
   for (const auto& [id, row] : input.training13_pro) {
     const auto game14 = input.game14_pro.find(id);
     if (id >= 400 || game14 == input.game14_pro.end()) continue;
@@ -107,6 +115,22 @@ bool LearnProMap(const WWE13RowsInput& input, ProMap* result, std::string* error
     for (size_t slot = 0; slot < 262; ++slot) {
       const uint16_t move = ReadLe16(row, 4 + slot * 2);
       if (move) result->playable_moves.insert(move);
+    }
+    ++result->playable_rows;
+    for (size_t slot = kFirstMoveSlot; slot < kEndMoveSlot; ++slot) {
+      const uint16_t move = ReadLe16(row, slot * 2);
+      if (!move) continue;
+      ++result->filled_rows[slot];
+      ++move_counts[slot][move];
+    }
+  }
+  for (size_t slot = kFirstMoveSlot; slot < kEndMoveSlot; ++slot) {
+    size_t best = 0;
+    for (const auto& [move, count] : move_counts[slot]) {  // ascending move id: ties keep the lowest id
+      if (count > best) {
+        best = count;
+        result->common_move[slot] = move;
+      }
     }
   }
 
@@ -182,6 +206,25 @@ bool ConvertPro(const Bytes& source, const Bytes& destination, const ProMap& map
   }
   *output = std::move(converted);
   return true;
+}
+
+// #195 (Kane '97-99 from WWE '13): a slot the '13 row leaves empty stays 0 in the converted row. When nearly every
+// playable 2K14 row has a move there (Kane: slot 18, side ground grapple face up, 90 of 91 rows), an empty slot
+// softlocks both wrestlers when the move is tried. Fill it with the slot's own 2K14 move if the game plays that move
+// anywhere, else with the move most playable rows use in that slot. Returns the number of slots filled.
+size_t FillEmptyMoveSlots(const ProMap& mapping, const Bytes& own_row, Bytes* pro) {
+  size_t filled = 0;
+  if (!pro || pro->size() != kPro14Size || own_row.size() != kPro14Size || mapping.playable_rows == 0) return 0;
+  for (size_t slot = kFirstMoveSlot; slot < kEndMoveSlot; ++slot) {
+    if (ReadLe16(*pro, slot * 2) != 0) continue;
+    if (mapping.filled_rows[slot] * 10 < mapping.playable_rows * 9) continue;  // under 90 %: empty is normal there
+    uint16_t move = ReadLe16(own_row, slot * 2);
+    if (!move || !mapping.playable_moves.contains(move)) move = mapping.common_move[slot];
+    if (!move) continue;
+    WriteLe16(pro, slot * 2, move);
+    ++filled;
+  }
+  return filled;
 }
 
 std::optional<uint16_t> OwnSizeSet(uint32_t source_id, const WWE13RowsInput& input,
@@ -339,6 +382,7 @@ bool ConvertWWE13Rows(const std::vector<WWE13RowsPort>& ports, const WWE13RowsIn
       const uint16_t size_set = own_size && *own_size == 613 ? *own_size : donor_size;
       WriteLe16(&pro, 584, size_set);
       WriteLe16(&pro, 600, size_set);
+      (void)FillEmptyMoveSlots(mapping, own_pro->second, &pro);
     } else {
       pro = donor_pro->second;
     }

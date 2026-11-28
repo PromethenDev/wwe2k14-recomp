@@ -1,6 +1,7 @@
 #include "launcher_core.h"
 
 #include "internal/util.h"
+#include "path_case.h"
 
 #include <algorithm>
 #include <array>
@@ -162,10 +163,19 @@ GameFilesStatus CheckGameFolder(const fs::path& folder, const Paths& paths) {
       }
     }
 
+    // Title update present but its data file missing: a warning, never a block.
+    std::error_code patch_error;
+    const fs::path patch = ResolvePathCase(folder, "pac/m3_patch.pac");
+    const bool patch_present = fs::is_regular_file(patch, patch_error);
+    status.update_data_missing = status.title_update == FileState::kFound && !patch_present;
+
     std::ostringstream detail;
     detail << "Base game: " << StateName(status.base_game) << "\n"
            << "Title update 1.0.3: " << StateName(status.title_update) << "\n"
            << "DLC packs: " << status.dlc_installed << " of " << status.dlc_known << " installed";
+    if (status.update_data_missing) {
+      detail << "\nTitle update data: m3_patch.pac is missing. Install the title update again.";
+    }
     status.detail = detail.str();
   } catch (...) {
     status.base_game = FileState::kCorrupt;

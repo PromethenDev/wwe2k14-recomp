@@ -104,7 +104,8 @@ int main(int argc, char** argv) {
   const std::string dup = "[Settings]\r\ncrowd=1\r\ncrowd=1\r\n";
   WriteAll(f, std::vector<uint8_t>(dup.begin(), dup.end()));
   r = li::UpdateFile(f, {{"crowd", "0"}});
-  Check(r.written && LauncherValue(std::string(ReadAll(f).begin(), ReadAll(f).end()), "crowd") == "0", "duplicates_replaced");
+  const auto dup_after = ReadAll(f);  // one buffer: begin/end of two ReadAll calls read out of bounds (found by the gate)
+  Check(r.written && LauncherValue(std::string(dup_after.begin(), dup_after.end()), "crowd") == "0", "duplicates_replaced");
 
   // No [Settings] section / no file / big-endian: nothing written.
   const std::string none = "[Music]\r\ncrowd=1\r\n";

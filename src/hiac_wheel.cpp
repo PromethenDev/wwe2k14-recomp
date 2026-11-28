@@ -92,8 +92,12 @@ PPC_FUNC(sub_825CC428);
 }
 
 // Apply: G's first 64 bytes come from M+12 here (3:67632-67642). Runs for every match, so a later match gets its own table values back.
+extern "C" void ArenaPageAfterApply(uint8_t* base, uint32_t m, uint32_t g);  // arena_page.cpp: imports on arena 25 keep entrances
+
 extern "C" PPC_FUNC(sub_822CB218) {
+  const uint32_t m = ctx.r3.u32;  // M (3.cpp: mr r31,r3)
   __imp__sub_822CB218(ctx, base);
+  ArenaPageAfterApply(base, m, kG);
   const int on = Mode();
   if (!on) return;
   const uint32_t row = PPC_LOAD_U8(kG + 0);

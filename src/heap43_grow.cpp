@@ -13,6 +13,8 @@
 #include <rex/ppc/context.h>
 #include <rex/ppc/memory.h>
 
+void wwe2k14_note_layout(uint32_t table);  // src/present_interval.cpp (G41)
+
 namespace {
 constexpr uint32_t kMatchLayoutTable = 0x83625BF8;
 constexpr uint32_t kGrowKiB = 8192;
@@ -39,6 +41,7 @@ extern "C" PPC_FUNC(sub_827DDC78) {
   const uint32_t out = ctx.r3.u32;   // r3/r4 are volatile: save before the call
   const uint32_t table = ctx.r4.u32;
   __imp__sub_827DDC78(ctx, base);
+  wwe2k14_note_layout(table);
   if (Enabled() && table == kMatchLayoutTable) {
     const uint32_t v = PPC_LOAD_U32(out + 43 * 4);
     if (v == 39424) {  // exact retail value, otherwise leave it

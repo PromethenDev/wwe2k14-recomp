@@ -73,6 +73,13 @@ Result ApplyWWE13ArenaStagedFiles(const Paths& launcher_paths, const std::filesy
                                   CancelFlag& cancel);
 Result UndoWWE13ArenaImport(const Paths& launcher_paths, const std::filesystem::path& game_folder,
                             const ProgressFn& progress, CancelFlag& cancel);
+// Owner 11-27 (Mods page Remove): undoes the WWE '13 wrestler import together with what sits on top of it, top layer
+// first: the WWE '13 arenas, then the WWE 2K15 wrestlers, then the WWE '13 wrestlers. A failed step stops the rest.
+Result RemoveWWE13ImportWithLayers(const Paths& launcher_paths, const std::filesystem::path& game_folder,
+                                   const ProgressFn& progress, CancelFlag& cancel);
+// The same for the WWE 2K15 wrestlers: the WWE '13 arenas (the top layer) first, then the WWE 2K15 wrestlers.
+Result RemoveWWE15ImportWithLayers(const Paths& launcher_paths, const std::filesystem::path& game_folder,
+                                   const ProgressFn& progress, CancelFlag& cancel);
 bool HasWWE13ArenaImport(const Paths& launcher_paths);
 
 // Owner 11-18 Mods on/off switch (mods_switch.cpp): every file an import layer changed (WWE '13 wrestlers, WWE '13 arenas,

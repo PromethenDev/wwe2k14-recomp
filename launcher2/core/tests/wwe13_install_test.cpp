@@ -5,6 +5,7 @@
 #include "../wwe13_install.h"
 
 #include <array>
+#include <atomic>
 #include <cassert>
 #include <filesystem>
 #include <fstream>
@@ -148,8 +149,28 @@ int main() {
       std::cout << "lock test: " << blocked.error << "\n";
     }
 #endif
+    // The Mods page reads the undo record on every frame (HasWWE13Import, UI thread) while Undo runs on a worker.
+    // On Windows an open file cannot be deleted: the undo's last step (removing current.txt) failed with "undo
+    // record could not be removed" and rolled back (owner laptop 11-26, v1.7.0). Undo must survive that reader.
+    std::atomic<bool> reading{true};
+    std::thread ui_reader([&] { while (reading.load()) (void)HasWWE13Import(paths); });
+#ifdef _WIN32
+    std::thread undo_hold;
+    {
+      const fs::path pointer = paths.backups_dir / "wwe13-import" / "current.txt";
+      HANDLE h = CreateFileW(pointer.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
+                             OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+      Check(h != INVALID_HANDLE_VALUE, "could not open the undo record for the undo lock test");
+      undo_hold = std::thread([h] { std::this_thread::sleep_for(std::chrono::milliseconds(800)); CloseHandle(h); });
+    }
+#endif
     const Result undone = UndoWWE13Import(paths, game, {}, cancel);
-    Check(undone.ok, undone.error.c_str());
+    reading.store(false);
+    ui_reader.join();
+#ifdef _WIN32
+    undo_hold.join();
+#endif
+    Check(undone.ok, ("undo with the record briefly held / read by the Mods page failed: " + undone.error).c_str());
     Check(!HasWWE13Import(paths), "undo left an active importer manifest");
     Check(Read(target) == original, "undo did not restore the exact original game bytes");
     Check(Read(hardlink) == original, "undo changed the external hard link");

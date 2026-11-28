@@ -1,6 +1,7 @@
 #include "wwe13_arena_install.h"
 
 #include <algorithm>
+#include <array>
 #include <cctype>
 #include <chrono>
 #include <cstring>
@@ -100,6 +101,58 @@ std::string WWE13ArenaPicture(uint32_t source_id) {
 
 fs::path WWE13ArenaListFile(const Paths& paths) { return paths.exe_dir / "mods" / "wwe13" / "arenas.txt"; }
 
+std::vector<WWE13ImportedArena> ParseWWE13ImportedArenas(const std::string& list_text,
+                                                          const std::map<uint32_t, std::string>& names) {
+  std::vector<WWE13ImportedArena> arenas;
+  std::set<uint32_t> seen;
+  size_t at = 0;
+  while (at < list_text.size()) {
+    size_t end = list_text.find('\n', at);
+    if (end == std::string::npos) end = list_text.size();
+    const std::string line = list_text.substr(at, end - at);
+    at = end + 1;
+    size_t i = 0;
+    while (i < line.size() && (line[i] == ' ' || line[i] == '\t')) ++i;
+    uint32_t id = 0;
+    size_t digits = 0;
+    while (i < line.size() && std::isdigit(static_cast<unsigned char>(line[i])) && digits < 3) {
+      id = id * 10 + uint32_t(line[i] - '0');
+      ++i;
+      ++digits;
+    }
+    // As the game's reader (arena_list.h) for the lines the launcher writes: a number below 100, then a tag.
+    if (digits == 0 || id >= 100 || i >= line.size() || (line[i] != ' ' && line[i] != '\t')) continue;
+    while (i < line.size() && (line[i] == ' ' || line[i] == '\t')) ++i;
+    if (i >= line.size() || line[i] == '\r') continue;
+    if (!seen.insert(id).second) continue;
+    WWE13ImportedArena arena;
+    arena.arena = id;
+    const auto it = names.find(id);
+    arena.name = it != names.end() && !it->second.empty() ? it->second : "ARENA " + std::to_string(id);
+    arenas.push_back(std::move(arena));
+  }
+  return arenas;
+}
+
+std::vector<WWE13ImportedArena> ReadWWE13ImportedArenas(const Paths& paths, const fs::path& game_folder) {
+  Bytes list;
+  if (!ReadFile(WWE13ArenaListFile(paths), &list)) return {};
+  std::map<uint32_t, std::string> names;
+  Bytes string_pac;
+  std::string error;
+  // The import writes the same name into all 9 arena-name tables (the tables with key 40002), so any of them gives it.
+  WWE13StringKeyMap keys;
+  if (!game_folder.empty() && ReadFile(ResolvePathCase(game_folder, "pac/string.pac"), &string_pac) &&
+      ReadWWE13StringKeyValues(string_pac, &keys, &error, 40002))  // no names: the list still shows the numbers
+    for (const auto& [key, value] : keys)
+      if (key >= 40002 && key < 40002 + 100) {
+        std::string name(value.begin(), value.end());
+        name = name.substr(0, name.find('\0'));
+        if (!name.empty()) names.emplace(key - 40002, std::move(name));
+      }
+  return ParseWWE13ImportedArenas(std::string(list.begin(), list.end()), names);
+}
+
 std::vector<WWE13ArenaItem> ListWWE13Arenas(const fs::path& wwe13_base, std::string* error) {
   std::vector<WWE13ArenaItem> items;
   std::map<uint32_t, std::string> names;
@@ -137,8 +190,11 @@ std::vector<uint32_t> FreeWWE13ArenaNumbers(const fs::path& game_folder) {
 
 Result RunWWE13ArenaImport(const Paths& paths, const fs::path& game_folder, const fs::path& wwe13_base,
                            const std::vector<uint32_t>& source_ids, const fs::path& bink_converter,
-                           const ProgressFn& progress, CancelFlag& cancel, WWE13ArenaImportSummary* summary) {
+                           const ProgressFn& progress, CancelFlag& cancel, WWE13ArenaImportSummary* summary,
+                           const std::vector<uint32_t>& target_ids) {
   if (source_ids.empty()) return Result::Fail("Choose at least one WWE '13 arena.");
+  if (!target_ids.empty() && target_ids.size() != source_ids.size())
+    return Result::Fail("Internal error: one arena number is needed for each arena.");
   if (HasWWE13ArenaImport(paths)) return Result::Fail("Undo the imported WWE '13 arenas before importing arenas again.");
   // Same depth rule as the wrestler import: Windows stops at 260 characters.
   if (internal::PathToUtf8(paths.exe_dir).size() > 125)
@@ -150,7 +206,8 @@ Result RunWWE13ArenaImport(const Paths& paths, const fs::path& game_folder, cons
     return Result::Fail("Only " + std::to_string(free.size()) + " arena slots are free; choose fewer arenas.");
 
   std::vector<WWE13ArenaPort> ports;
-  std::set<uint32_t> seen;
+  std::set<uint32_t> seen, used_targets;
+  const std::set<uint32_t> free_set(free.begin(), free.end());
   for (size_t i = 0; i < source_ids.size(); ++i) {
     const uint32_t id = source_ids[i];
     auto item = std::find_if(items.begin(), items.end(), [&](const auto& x) { return x.source_id == id; });
@@ -159,8 +216,10 @@ Result RunWWE13ArenaImport(const Paths& paths, const fs::path& game_folder, cons
     if (!seen.insert(id).second) return Result::Fail(item->name + " was chosen twice.");
     WWE13ArenaPort port;
     port.source_id = id;
-    port.target_id = free[i];
-    port.tag = "W13_" + Pad(free[i], 2);
+    port.target_id = target_ids.empty() ? free[i] : target_ids[i];
+    if (!free_set.count(port.target_id) || !used_targets.insert(port.target_id).second)
+      return Result::Fail("Arena number " + std::to_string(port.target_id) + " is not free for " + item->name + ".");
+    port.tag = "W13_" + Pad(port.target_id, 2);
     port.picture = item->picture;
     port.name = item->name;
     ports.push_back(port);
@@ -258,6 +317,109 @@ Result RunWWE13ArenaImport(const Paths& paths, const fs::path& game_folder, cons
   for (const auto& port : ports)
     result_summary.lines.insert(result_summary.lines.begin(), port.name + " -> arena " + std::to_string(port.target_id));
   if (summary) *summary = std::move(result_summary);
+  return Result::Ok();
+}
+
+bool PlanWWE13ArenaRemoval(const std::vector<WWE13ImportedArena>& installed, const std::vector<WWE13ArenaItem>& items,
+                           uint32_t remove_arena, WWE13ArenaKeepPlan* plan, std::string* error) {
+  auto fail = [&](const std::string& message) { if (error) *error = message; return false; };
+  if (!plan) return fail("Internal error: no plan.");
+  *plan = {};
+  bool found = false;
+  for (const WWE13ImportedArena& arena : installed) {
+    if (arena.arena == remove_arena) { found = true; continue; }
+    const WWE13ArenaItem* match = nullptr;
+    for (const WWE13ArenaItem& item : items)
+      if (item.name == arena.name) {
+        if (match) return fail("Two WWE '13 arenas are called " + arena.name + "; remove all arenas and import again instead.");
+        match = &item;
+      }
+    if (!match) return fail(arena.name + " (arena " + std::to_string(arena.arena) + ") was not found in your WWE '13 files, so it "
+                            "could not be put back. Nothing was changed.");
+    if (!match->available) return fail(arena.name + ": " + match->missing_reason + ". Nothing was changed.");
+    plan->sources.push_back(match->source_id);
+    plan->targets.push_back(arena.arena);
+  }
+  if (!found) return fail("Arena " + std::to_string(remove_arena) + " is not one of the imported arenas.");
+  return true;
+}
+
+Result RemoveOneWWE13Arena(const Paths& paths, const fs::path& game_folder, const fs::path& wwe13_base, uint32_t remove_arena,
+                           const fs::path& bink_converter, const ProgressFn& progress, CancelFlag& cancel,
+                           std::vector<std::string>* notes) {
+  const std::vector<WWE13ImportedArena> installed = ReadWWE13ImportedArenas(paths, game_folder);
+  WWE13ArenaKeepPlan plan;
+  std::string error;
+  if (installed.size() > 1) {
+    const std::vector<WWE13ArenaItem> items = ListWWE13Arenas(wwe13_base, &error);
+    if (!PlanWWE13ArenaRemoval(installed, items, remove_arena, &plan, &error)) return Result::Fail(error);
+    // Review 11-28: everything the put-back needs is checked BEFORE the arenas come off, so a refusal changes nothing.
+    if (internal::PathToUtf8(paths.exe_dir).size() > 125)
+      return Result::Fail("This game folder's location is too long for Windows. Move the folder closer to the top of the drive, "
+                          "for example C:\\Games, and try again. Nothing was changed.");
+    for (uint32_t target : plan.targets)
+      if (std::find(kImportTargets.begin(), kImportTargets.end(), target) == kImportTargets.end())
+        return Result::Fail("Arena number " + std::to_string(target) + " cannot be imported again by this launcher. Use Remove all, "
+                            "then import the arenas again. Nothing was changed.");
+    std::vector<WWE13ArenaPort> ports;
+    for (uint32_t source : plan.sources) {
+      WWE13ArenaPort port;
+      port.source_id = source;
+      ports.push_back(port);
+    }
+    // Read every WWE '13 file the put-back needs (not only "is it there"), and check free space for the put-back
+    // (Fable review 11-28): a failure after the arenas are off would leave the player with none.
+    uint64_t source_bytes = 0, game_bytes = 0;
+    for (const std::string& rel : WWE13ArenaSourceFiles(ports)) {
+      if (cancel.load(std::memory_order_relaxed)) return Result::Fail("Removing the arena was cancelled. Nothing was changed.");
+      if (progress) progress(0, 1, "Checking WWE '13 " + rel);
+      Bytes bytes;
+      if (!ReadBaseFile(wwe13_base, rel, &bytes) || bytes.empty())
+        return Result::Fail("The WWE '13 file " + rel + " could not be read, so the other arenas could not be put back. "
+                            "Nothing was changed.");
+      source_bytes += bytes.size();
+    }
+    for (const std::string& rel : WWE13ArenaGameFiles()) {
+      std::error_code ec;
+      const uintmax_t size = fs::file_size(game_folder / rel, ec);
+      if (!ec) game_bytes += size;
+    }
+    constexpr uint64_t kMiB = 1024ull * 1024ull;
+    std::error_code temp_error;
+    fs::path temp = fs::temp_directory_path(temp_error);
+    if (temp_error) temp = paths.exe_dir;
+    const std::array<std::pair<fs::path, uint64_t>, 3> needs{{
+        {temp, source_bytes + 2 * game_bytes + 1024 * kMiB},     // '13 files, staged output, converted movies
+        {game_folder, 2 * game_bytes + 512 * kMiB},             // the new files beside the old during the swap
+        {paths.exe_dir, game_bytes + 512 * kMiB}}};             // the undo set's copies (backups beside the launcher)
+    for (const auto& [where, required] : needs) {
+      std::error_code ec;
+      const fs::space_info info = fs::space(where, ec);
+      if (!ec && info.available < required)
+        return Result::Fail("Not enough free disk space at " + internal::PathToUtf8(where) + " to put the other arenas back: about " +
+                            std::to_string((required + kMiB - 1) / kMiB) + " MiB is needed, " +
+                            std::to_string(info.available / kMiB) + " MiB is free. Nothing was changed.");
+    }
+    if (bink_converter.empty() && notes)
+      notes->push_back("The stage movie converter is missing, so the other arenas go back without their stage movies.");
+  } else if (installed.empty() || installed.front().arena != remove_arena) {
+    return Result::Fail("Arena " + std::to_string(remove_arena) + " is not one of the imported arenas.");
+  }
+  // The player's Stop only counts until the arenas are off (that undo rolls back cleanly).
+  const Result undone = UndoWWE13ArenaImport(paths, game_folder, progress, cancel);
+  if (!undone.ok) return undone;
+  if (plan.sources.empty()) return Result::Ok();
+  // Putting the others back is never cancelled (as the 2K15 put-back in wwe13_install.cpp): stopping here would lose them.
+  CancelFlag keep_going{false};
+  WWE13ArenaImportSummary summary;
+  const Result again = RunWWE13ArenaImport(paths, game_folder, wwe13_base, plan.sources, bink_converter, progress, keep_going,
+                                           &summary, plan.targets);
+  if (!again.ok)
+    return Result::Fail("The arena was removed, but the other arenas could not be put back: " + again.error +
+                        " Import them again in Mods > Arenas.");
+  if (notes)
+    for (const std::string& line : summary.lines)
+      if (line.find(" -> arena ") == std::string::npos) notes->push_back(line);  // problems only, not the arena list
   return Result::Ok();
 }
 

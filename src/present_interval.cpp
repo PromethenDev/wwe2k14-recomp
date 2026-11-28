@@ -15,6 +15,7 @@
 #endif
 #include "native/ring_wait_pacing.h"
 #include "native/load_lock_core.h"
+#include "native/lock30_match_core.h"
 
 #include <atomic>
 #include <chrono>
@@ -625,11 +626,29 @@ extern "C" PPC_FUNC(sub_82BBA620) {
   }
 }
 
+// G41: sub_827DDC78 (src/heap43_grow.cpp) reports every memory layout; main guest thread, like the frame end below.
+namespace {
+wwe2k14::lock30::MatchLock g_match_lock;
+}
+void wwe2k14_note_layout(uint32_t table) { g_match_lock.OnLayout(table, SteadyUs()); }
+
 // LOCK_30=2: apply a deferred restore at the frame-end entry. The restore body is a leaf without arguments that only
 // writes the rate struct; the volatile registers it clobbers are saved around it so the frame-end sees its own entry
 // state (r3 = its argument).
 extern "C" PPC_FUNC(__imp__sub_82BABD38);
 extern "C" PPC_FUNC(sub_82BABD38) {
+  if (Lock30Requested() && !g_lock30_active.load(std::memory_order_relaxed) &&
+      g_match_lock.ShouldEngage(PPC_LOAD_U32(kRateGlobal), SteadyUs())) {  // entrances off: the game never asks
+    const PPCRegister r5 = ctx.r5, r6 = ctx.r6, r7 = ctx.r7, r8 = ctx.r8, r9 = ctx.r9, r10 = ctx.r10, r11 = ctx.r11;
+    const PPCRegister f0 = ctx.f0, f10 = ctx.f10, f11 = ctx.f11, f12 = ctx.f12, f13 = ctx.f13;
+    const auto cr6 = ctx.cr6;
+    const auto fpscr = ctx.fpscr;
+    sub_82BBA580(ctx, base);  // our hook: sets and logs the lock
+    ctx.r5 = r5; ctx.r6 = r6; ctx.r7 = r7; ctx.r8 = r8; ctx.r9 = r9; ctx.r10 = r10; ctx.r11 = r11;
+    ctx.f0 = f0; ctx.f10 = f10; ctx.f11 = f11; ctx.f12 = f12; ctx.f13 = f13;
+    ctx.cr6 = cr6;
+    ctx.fpscr = fpscr;
+  }
   if (Lock30Mode() == 4 && g_lock30_active.load(std::memory_order_relaxed)) {
     const bool loading = wwe2k14::loadlock::g_loading.load(std::memory_order_relaxed);
     const uint32_t before = PPC_LOAD_U32(kRateGlobal);

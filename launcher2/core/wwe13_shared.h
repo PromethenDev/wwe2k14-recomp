@@ -14,6 +14,15 @@
 
 namespace wwe2k14::launcher {
 
+// #142: where an imported WWE '13 wrestler's victory (Winning "6<target>") comes from. Recipe win=13: his own '13
+// victory, or NONE when WWE '13 has none (the game then plays its generic victory; the body donor's would make him
+// celebrate as the donor, e.g. Brodus Clay or AJ Lee). win=donor: the 2K14 donor's victory, renumbered.
+enum class WWE13VictorySource { Own13, Donor, None };
+inline WWE13VictorySource WWE13PickVictory(const std::string& win, bool has_own13) {
+  if (win == "13") return has_own13 ? WWE13VictorySource::Own13 : WWE13VictorySource::None;
+  return WWE13VictorySource::Donor;
+}
+
 // chEtc rows replaced in CHAR/DAT, DSBD and PRO (build_test.patch_chetc).
 bool WWE13SharedPatchChEtc(const WWE13ConvertBytes& source, const std::vector<WWE13ConvertedRows>& rows,
                            WWE13ConvertBytes* output, std::string* error);

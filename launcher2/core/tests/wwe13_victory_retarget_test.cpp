@@ -1,7 +1,6 @@
-// Victory EVP donor fallback (#142): when the WWE '13 source has no victory, BuildWinningPac
-// reuses the 2K14 donor's EVP but must retarget its own-number word (Be16 at expanded +32,
-// 6000+donor) to 6000+target, or the game plays the per-gender default victory. The test
-// exercises the exported shared form of that logic, WWE13SharedRetargetEvp.
+// Victory choice (#142, 11-26): win=13 with a complete '13 victory (EVP and EVZ) -> his own; without one -> no entry, the
+// game's generic victory (filing the body donor's made 39 imports celebrate as Brodus Clay / AJ Lee). win=donor -> the
+// donor's EVP with its own-number word (Be16 at expanded +32, 6000+donor) retargeted to 6000+target (WWE13SharedRetargetEvp).
 #include "../wwe13_convert.h"
 #include "../wwe13_shared.h"
 
@@ -32,6 +31,10 @@ void PutBe16(std::vector<uint8_t>* bytes, size_t at, uint16_t value) {
 
 int main() {
   try {
+    // #142 (11-26): no '13 victory -> no entry (generic victory), never the body donor's (Brodus Clay 319 / AJ Lee 298).
+    Check(WWE13PickVictory("13", true) == WWE13VictorySource::Own13, "own '13 victory must be used");
+    Check(WWE13PickVictory("13", false) == WWE13VictorySource::None, "no '13 victory must not take the body donor's");
+    Check(WWE13PickVictory("donor", false) == WWE13VictorySource::Donor, "win=donor keeps the donor's victory");
     constexpr uint32_t kDonorId = 152;
     constexpr uint32_t kTargetId = 400;
     constexpr uint16_t kOldKey = static_cast<uint16_t>(6000 + kDonorId);   // 6152

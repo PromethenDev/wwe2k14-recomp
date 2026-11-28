@@ -113,8 +113,9 @@ bool DecodeWWE13PacPlain(const WWE13ConvertBytes& pac, WWE13ConvertBytes* plain,
 bool DecodeWWE13ZlibLeaf(const WWE13ConvertBytes& leaf, WWE13ConvertBytes* plain, std::string* error);
 bool EncodeWWE13ZlibLeaf(const WWE13ConvertBytes& original_leaf, const WWE13ConvertBytes& plain,
                          WWE13ConvertBytes* leaf, std::string* error);
+// sentinel != 0: only the tables that carry that key (the same rule ConvertWWE13StringKeysAt writes by).
 bool ReadWWE13StringKeyValues(const WWE13ConvertBytes& pac, WWE13StringKeyMap* values,
-                              std::string* error);
+                              std::string* error, uint32_t sentinel = 0);
 
 // Stage 3: donor-based DAT/DSBD rows and the learned WWE '13 to 2K14 PRO row conversion.
 struct WWE13RowsPort {

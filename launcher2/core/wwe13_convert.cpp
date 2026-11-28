@@ -1040,7 +1040,7 @@ bool ConvertWWE13StringKeysAt(const WWE13ConvertBytes& source_pac,
 }
 
 bool ReadWWE13StringKeyValues(const WWE13ConvertBytes& pac, WWE13StringKeyMap* values,
-                              std::string* error) {
+                              std::string* error, uint32_t sentinel) {
   if (error) error->clear();
   if (!values) return Fail(error, "The SDB key-value output map is missing.");
   Bytes plain;
@@ -1060,6 +1060,7 @@ bool ReadWWE13StringKeyValues(const WWE13ConvertBytes& pac, WWE13StringKeyMap* v
         if (!DecodeSdbLeaf(leaf.data, &sdb_plain, &decode_error)) continue;
         std::map<uint32_t, std::pair<uint32_t, uint32_t>> table_entries;
         if (!ParseSdbTable(sdb_plain, &table_entries, nullptr, &decode_error)) continue;
+        if (sentinel != 0 && !table_entries.count(sentinel)) continue;
         if (!ReadSdbKeyValues(sdb_plain, &result, error)) return false;
       }
     }

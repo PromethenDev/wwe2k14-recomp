@@ -273,7 +273,9 @@ void TestWWE15DiscImage(const fs::path& output, const std::vector<uint8_t>& xex2
                            "pac/ch/chEtc.pac", "pac/ch/ch424.pac", "pac/ch/ch398.pac", "pac/ch/ch301.pac",
                            "pac/ch/ch302.pac", "pac/menu/menuHD2.pac", "pac/menu/menuSD2.pac", "pac/menu/menuHD.pac",
                            "pac/evt/Entrance03.pac", "pac/evt/entrance09.pac", "pac/evt/Winning01.pac",
-                           "pac/evt/evtobj.pac", "pac/evt/evtmov.pac", "pac/edit/edit.pac", "movies/intro.bik"})
+                           "pac/evt/evtobj.pac", "pac/evt/evtmov.pac", "pac/edit/edit.pac", "movies/intro.bik",
+                           "movies/titantron/ent_0301_0_0.bk2", "movies/titantron/ent_0302_0_0.bk2",
+                           "movies/titantron/ent_0398_0_0.bk2", "movies/titantron/tag_0007_0_0.bk2"})
     add(path);
   const fs::path iso = root / "My Games" / "WWE 2K15 (USA).iso";
   BuildImage(iso, 0x02080000, files);  // XGD3 layout, as WWE 2K15 discs are
@@ -312,8 +314,24 @@ void TestWWE15DiscImage(const fs::path& output, const std::vector<uint8_t>& xex2
   const std::set<std::string> expected{
       "pac/m3.pac", "pac/createmode.pac", "pac/gm.pac", "pac/prtcls.pac", "pac/mot00.pac", "pac/ch/chEtc.pac",
       "pac/ch/ch424.pac", "pac/ch/ch398.pac", "pac/ch/ch301.pac", "pac/menu/menuHD2.pac", "pac/menu/menuSD2.pac",
-      "pac/evt/Entrance03.pac", "pac/evt/entrance09.pac", "pac/evt/Winning01.pac", "pac/evt/evtobj.pac"};
+      "pac/evt/Entrance03.pac", "pac/evt/entrance09.pac", "pac/evt/Winning01.pac", "pac/evt/evtobj.pac",
+      "movies/titantron/ent_0301_0_0.bk2", "movies/titantron/tag_0007_0_0.bk2"};
   Check(copied == expected, "copy-out did not copy exactly the files the import reads");
+  // GitHub #155: a film a chosen recipe names (titantron=ent_0398: Rowan/Harper show Bray's film) comes along too,
+  // also when Bray himself is not chosen; a film named twice is copied once.
+  {
+    const fs::path dest2 = output / "wwe15-copy-films";
+    std::string error2;
+    CancelFlag go{false};
+    Check(ExtractWWE15DiscFiles(iso, dest2, {301}, {}, &go, &error2, {"ent_0398", "ent_0301", "tag_0007"}),
+          "copy-out with named films failed: " + error2);
+    std::set<std::string> copied2;
+    for (const auto& entry : fs::recursive_directory_iterator(dest2))
+      if (entry.is_regular_file()) copied2.insert(entry.path().lexically_relative(dest2).generic_string());
+    auto expected2 = expected;
+    expected2.insert("movies/titantron/ent_0398_0_0.bk2");
+    Check(copied2 == expected2, "copy-out did not bring the named film ent_0398 (or brought another)");
+  }
   for (const auto& file : files)
     if (copied.count(file.first.generic_string()))
       Check(ReadFile(dest / file.first) == file.second, "copied file differs: " + file.first.generic_string());

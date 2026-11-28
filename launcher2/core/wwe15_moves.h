@@ -104,7 +104,13 @@ struct WWE15MoveFacts {
   WWE15Bytes prm15_rows;           // WWE 2K15 PRM leaf 0 (40-byte rows)
   std::set<uint16_t> waze15;       // IDs with a WWE 2K15 move-list record
   std::set<uint16_t> playable14;   // IDs in any playable stock WWE 2K14 PRO row (field 576 != 255)
+  // #195: per move slot (0..261, PRO +4 + 2*slot), how many playable stock rows fill it, and how many such rows exist.
+  // Empty (size 0) = unknown: PlanWWE15Moves then leaves empty slots as they are.
+  std::vector<size_t> filled14;
+  size_t playable_rows14 = 0;
 };
+// Counts playable_rows14 / filled14 and adds every move to playable14 for one stock WWE 2K14 PRO row.
+void AddWWE15PlayableRow(const WWE15Bytes& pro14_row, WWE15MoveFacts* facts);
 // data/wwe2k15-moves.tsv: research decisions, move/wrestler IDs only.
 struct WWE15MoveRules {
   std::map<uint16_t, std::string> unsupported;            // 2K15 moves using events/bone flags 2K14 lacks

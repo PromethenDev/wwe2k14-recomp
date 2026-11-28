@@ -1,5 +1,5 @@
 // Imported arenas on the arena-select WrestleMania page (G4 Path B, docs/tasks/G4-arenas-report.md). OFF unless
-// WWE2K14_ARENA_LIST=<file> names a list the launcher writes: one "id tag" per line (id < 100, a free arena number; tag =
+// WWE2K14_ARENA_LIST=<file> names a list the launcher writes: one "id tag [ramp]" per line (arena_list.h) (id < 100, a free arena number; tag =
 // the picture name in MatchHD/SD.pac MLYE/MCAS leaf 7001). "N:line" = generated/wwe2k14_recomp.N.cpp.
 //
 // The page (update image) shows the 28 WrestleMania entries of the (id, tag) table at 0x82039618 as a scrolling grid:
@@ -20,6 +20,8 @@
 #include <mutex>
 #include <vector>
 
+#include "arena_list.h"
+
 #include <rex/logging.h>
 #include <rex/ppc/context.h>
 #include <rex/ppc/memory.h>
@@ -34,14 +36,15 @@ constexpr uint32_t kTagAreaEnd = 0x8224B800;
 constexpr uint32_t kRecArea = 0x8224B800;      // relocated arena record table (same slack, up to 0x82250000)
 constexpr uint32_t kRecAreaEnd = 0x82250000;
 constexpr uint32_t kRecPtr = 0x836F2C84;       // game: pointer to the 108-byte arena records (3:53756), count at +4
-constexpr uint32_t kRecSize = 108;
+using arenalist::kRecSize;
 constexpr uint32_t kRecTemplateId = 5;         // imported arenas take this arena's match-type flags (a plain pay-per-view arena)
-constexpr uint32_t kFlagFirst = 24, kFlagLast = 43;  // match-type permission bytes of an arena record
+using arenalist::kFlagFirst;
+using arenalist::kFlagLast;
 constexpr uint32_t kRecUnusedId = 20;         // an unused id with a record ('(null)' name): shape for new records
 constexpr uint32_t kPadMasks = 0x8200F520;  // per pad 16 bytes: up, left?, down, right? masks (50:45196 reads +0 / +8)
 constexpr uint32_t kRandom = 300;
 
-struct Entry { uint32_t id, tag; };
+struct Entry { uint32_t id, tag; int ramp = -1; };  // ramp: record +31 from the list, -1 = not given
 std::mutex g_mu;
 bool g_ready = false, g_on = false;
 std::vector<Entry> g_virtual;   // whole list, length multiple of 5 beyond the first 28
@@ -105,11 +108,11 @@ void Load(uint8_t* base) {
     return at;
   };
   while (std::fgets(line, sizeof line, f)) {
-    unsigned id = 0; char tag[64] = {0};
-    if (std::sscanf(line, "%u %63s", &id, tag) != 2 || id >= 100) continue;
-    const uint32_t t = put_tag(tag);
+    arenalist::Line parsed;
+    if (!arenalist::Parse(line, &parsed)) continue;
+    const uint32_t t = put_tag(parsed.tag);
     if (!t) break;
-    g_virtual.push_back({id, t});
+    g_virtual.push_back({parsed.id, t, parsed.ramp});
   }
   std::fclose(f);
   if (g_virtual.size() == kWmCount) return;
@@ -130,6 +133,19 @@ void Show(uint8_t* base, uint32_t window) {
   }
   REXLOG_INFO("[arena-page] window row {} (slot 0 = id {})", window, g_virtual[5 * window].id);
 }
+// One imported id's record edits: template flags + own stage film number (arenalist::ImportRecordBytes), then the ramp type.
+void ApplyImport(uint8_t* base, uint32_t r, uint32_t templ, uint32_t id, int ramp) {
+  uint8_t rec[kRecSize], tpl[kRecSize];
+  for (uint32_t b = 0; b < kRecSize; ++b) { rec[b] = PPC_LOAD_U8(r + b); tpl[b] = PPC_LOAD_U8(templ + b); }
+  const unsigned film_was = rec[arenalist::kFilmByte];
+  arenalist::ImportRecordBytes(rec, tpl, id);
+  for (uint32_t b = 0; b < kRecSize; ++b) PPC_STORE_U8(r + b, rec[b]);
+  REXLOG_INFO("[arena-page] id {}: film {} -> {} (record +5, /MOVT/M{:03d})", id, film_was, id, id);
+  if (ramp >= 0) {
+    PPC_STORE_U8(r + arenalist::kRampTypeByte, static_cast<uint8_t>(ramp));
+    REXLOG_INFO("[arena-page] id {}: ramp type {} written (record +31)", id, ramp);
+  }
+}
 // The game's arena records (loader sub_822C54E8, 3:53710): count at kRecPtr+4, records of 108 bytes, +4 arena id, +7 order
 // index (sub_822C4428 maps index -> id), +25/+38 per-match-type flags (sub_822C56E8). The exhibition store sub_82927A90 only
 // accepts ids of the allowed list sub_829249D0 builds from these records, so an id without a record is dropped (g4-menu3/4).
@@ -147,8 +163,10 @@ void ExtendRecords(uint8_t* base) {
     if (id == kRecUnusedId) unused = r;
   }
   // Existing target records keep their first 8 bytes (+4 arena id, +7 order index) and take the template's bytes 24-43,
-  // the per-match-type flags read by sub_822C56E8. Targets without a record need a new entry in the relocated table.
+  // which include the match-type flags +25/+38 read by sub_822C56E8 (other bytes have their own readers; +31 = ramp type is
+  // then set from the list). Targets without a record need a new entry in the relocated table.
   std::vector<uint32_t> add;
+  std::vector<int> add_ramp;
   uint32_t existing_records_updated = 0;
   for (size_t k = kWmCount; k < g_virtual.size(); ++k) {
     const uint32_t id = g_virtual[k].id;
@@ -157,12 +175,12 @@ void ExtendRecords(uint8_t* base) {
       for (uint32_t i = 0; i < count && templ; ++i) {
         const uint32_t r = table + kRecSize * i;
         if (PPC_LOAD_U8(r + 4) != id) continue;
-        for (uint32_t b = kFlagFirst; b <= kFlagLast; ++b) PPC_STORE_U8(r + b, PPC_LOAD_U8(templ + b));
+        ApplyImport(base, r, templ, id, g_virtual[k].ramp);
         ++existing_records_updated;
       }
       continue;
     }
-    add.push_back(id); have[id] = true;
+    add.push_back(id); add_ramp.push_back(g_virtual[k].ramp); have[id] = true;
   }
   if (add.empty() || !templ) {
     if (existing_records_updated)
@@ -185,8 +203,8 @@ void ExtendRecords(uint8_t* base) {
     // Shape of an unused id's record (+0 name key 40002+id, +4 id, +5 0x15, +7 order index, no path, later fields as the
     // unused record), plus the flag block 24-43 of the template, as for imported ids that already have a record.
     for (uint32_t b = 0; b < kRecSize; ++b) PPC_STORE_U8(r + b, unused ? PPC_LOAD_U8(unused + b) : 0);
-    for (uint32_t b = kFlagFirst; b <= kFlagLast; ++b) PPC_STORE_U8(r + b, PPC_LOAD_U8(templ + b));
     for (uint32_t b = 8; b < kFlagFirst; ++b) PPC_STORE_U8(r + b, 0);
+    ApplyImport(base, r, templ, add[k], add_ramp[k]);
     while (next_index < 255 && used[next_index]) ++next_index;
     used[next_index] = 1;
     PPC_STORE_U32(r + 0, 40002 + add[k]);
@@ -214,6 +232,25 @@ void RestoreHeapTable(uint8_t* base) {
   g_heap_table = g_heap_count = g_reloc_bytes = 0;
 }
 }  // namespace
+
+// Called by the match apply hook (hiac_wheel.cpp, sub_822CB218) after the original ran; m = its r3 (M), g = the live rules G.
+// The game turns entrances off for arena number 25 (a stock test stage); an imported arena there gets the game's own answer.
+extern "C" void ArenaPageAfterApply(uint8_t* base, uint32_t m, uint32_t g) {
+  if (!m) return;
+  const uint32_t arena = PPC_LOAD_U32(m + arenalist::kMArena);
+  if (arena != arenalist::kNoEntranceArena) return;
+  bool imported = false;
+  {
+    std::lock_guard<std::mutex> lk(g_mu);
+    Load(base);
+    for (size_t k = kWmCount; k < g_virtual.size() && !imported; ++k) imported = g_virtual[k].id == arena;
+  }
+  if (!arenalist::ImportOn25NeedsEntrances(arena, imported, PPC_LOAD_U32(m + arenalist::kMEntr468),
+                                           PPC_LOAD_U8(m + arenalist::kMEntr50), PPC_LOAD_U8(m + arenalist::kMEntr333)))
+    return;
+  PPC_STORE_U8(g + arenalist::kGNoEntrances, 0);
+  REXLOG_INFO("[arena-page] arena 25 is an import: entrances on (G+447 1 -> 0; the game keeps them off only for its test stage)");
+}
 
 extern "C" {
 PPC_FUNC(__imp__sub_82871390);

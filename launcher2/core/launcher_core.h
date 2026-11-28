@@ -356,6 +356,7 @@ struct GameFilesStatus {
   int dlc_known = 3;
   fs::path game_folder;
   std::string detail;  // one line per item for the UI
+  bool update_data_missing = false;  // title update present but pac/m3_patch.pac missing; warning only, never blocks
   bool ready() const { return base_game == FileState::kFound && title_update == FileState::kFound; }
 };
 // Checks one folder (same title-ID / TU checks as the game's src/game_version_check.cpp).

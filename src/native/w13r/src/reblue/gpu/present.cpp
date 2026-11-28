@@ -11,6 +11,7 @@
  */
 #include "gpu/gpu_census.h"
 #include "gpu/frame.h"
+#include "gpu/frame_abandon.h"
 #include "gpu/cpu_zones.h"
 
 #include <atomic>
@@ -108,12 +109,18 @@ void PaceFrame(bool idle = false) {
   }
 }
 
+#if defined(_WIN32)
+bool WindowMinimized(VideoState &s) {
+  const HWND window = s.swap_chain ? s.swap_chain->getWindow() : nullptr;
+  RECT rect = {};
+  return window && GetClientRect(window, &rect) &&
+         WindowShowsNothing(IsIconic(window), rect.right - rect.left, rect.bottom - rect.top);
+}
+#endif
+
 void AbandonFrame(VideoState &s, std::unique_lock<std::mutex> &lock) {
   s.frame_present_committed = true;
-  if (!s.command_list_open)
-    return;
-  SubmitOpenListLocked(s);
-  AdvanceAndWaitReused(s);
+  EndUnshownFrame(s.command_list_open, [&] { SubmitOpenListLocked(s); }, [&] { AdvanceAndWaitReused(s); });
   const u32 reclaimed = s.frame.load(std::memory_order_relaxed);
   lock.unlock();
   DrainSlot(s, reclaimed);
@@ -550,6 +557,16 @@ void Video::Present(GuestTexture *frontBuffer) {
     return;
   }
 
+#if defined(_WIN32)
+  // Before the resize below: rebuilding on a 0x0 window fails every frame, and on Vulkan it replaced the good DXGI
+  // swap chain by an empty one after 3 frames (#196). Nothing is presented until the window is back.
+  if (WindowMinimized(s)) {
+    AbandonFrame(s, lock);
+    PaceFrame(true);
+    return;
+  }
+#endif
+
   const bool resize_requested =
       s.resize_requested.exchange(false, std::memory_order_acq_rel);
 #if defined(__ANDROID__) && !defined(REBLUE_D3D12)
@@ -557,7 +574,8 @@ void Video::Present(GuestTexture *frontBuffer) {
     RebuildSwapChain(s, window);
   else
 #endif
-  if (!s.swap_chain || s.swap_chain->needsResize() || resize_requested) {
+  // framebuffers.empty(): a resize that failed leaves chains that kept their old size asking for no resize (#196).
+  if (!s.swap_chain || s.swap_chain->needsResize() || resize_requested || s.framebuffers.empty()) {
     RebuildSwapChain(s);
   }
 

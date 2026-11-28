@@ -8,6 +8,10 @@
 #include <iterator>
 
 #include "wwe13_arena.h"
+#include "wwe13_arena_install.h"
+#include "wwe13_install.h"
+#include "launcher_core.h"
+#include <sstream>
 
 namespace fs = std::filesystem;
 using namespace wwe2k14::launcher;
@@ -20,6 +24,61 @@ static bool Read(const fs::path& p, WWE13ConvertBytes* out) {
 }
 
 int main(int argc, char** argv) {
+  // list WWE13_BASE: the arenas the import offers; install LAUNCHER_DIR GAME WWE13_BASE ID,ID (as the launcher button)
+  if (argc == 3 && std::string(argv[1]) == "list") {
+    std::string error;
+    for (const auto& a : ListWWE13Arenas(argv[2], &error))
+      std::cout << a.source_id << "\t" << (a.available ? "ok" : a.missing_reason) << "\t" << a.name << "\n";
+    if (!error.empty()) std::cerr << "error: " << error << "\n";
+    return error.empty() ? 0 : 1;
+  }
+  if (argc == 6 && std::string(argv[1]) == "install13") {  // install13 LAUNCHER_DIR GAME WWE13_FOLDER ID,ID (wrestlers)
+    Paths paths = ResolvePaths(fs::path(argv[2]) / "wwe2k14-launcher");
+    CancelFlag cancel{false};
+    const WWE13ImportScan scan = ScanWWE13ImportSources(paths, argv[4], {}, cancel);
+    if (!scan.error.empty()) { std::cout << "scan: " << scan.error << "\n"; return 1; }
+    std::vector<uint32_t> ids;
+    std::stringstream in(argv[5]);
+    std::string item;
+    while (std::getline(in, item, ',')) ids.push_back(std::stoul(item));
+    WWE13ImportSummary summary;
+    const Result r = RunWWE13Import(paths, argv[3], scan, ids, {}, cancel, &summary);
+    std::cout << "wwe13 import: " << (r.ok ? "OK" : "FAILED: " + r.error) << "\n";
+    for (const auto& l : summary.lines) std::cout << "  " << l << "\n";
+    return r.ok ? 0 : 1;
+  }
+  if (argc == 4 && std::string(argv[1]) == "undo") {  // undo LAUNCHER_DIR GAME
+    Paths paths = ResolvePaths(fs::path(argv[2]) / "wwe2k14-launcher");
+    CancelFlag cancel{false};
+    const Result r = UndoWWE13ArenaImport(paths, argv[3], {}, cancel);
+    std::cout << "arena undo: " << (r.ok ? "OK" : "FAILED: " + r.error) << "\n";
+    return r.ok ? 0 : 1;
+  }
+  if (argc == 6 && std::string(argv[1]) == "remove1") {  // remove1 LAUNCHER_DIR GAME WWE13_FOLDER ARENA
+    Paths paths = ResolvePaths(fs::path(argv[2]) / "wwe2k14-launcher");
+    CancelFlag cancel{false};
+    fs::path converter = fs::path(argv[2]) / "wwe2k14-bink-convert";
+    if (!fs::is_regular_file(converter)) converter.clear();
+    std::vector<std::string> notes;
+    const Result r = RemoveOneWWE13Arena(paths, argv[3], argv[4], std::stoul(argv[5]), converter, {}, cancel, &notes);
+    std::cout << "arena remove1: " << (r.ok ? "OK" : "FAILED: " + r.error) << "\n";
+    for (const auto& n : notes) std::cout << "  note: " << n << "\n";
+    for (const auto& a : ReadWWE13ImportedArenas(paths, argv[3])) std::cout << "  " << a.arena << " " << a.name << "\n";
+    return r.ok ? 0 : 1;
+  }
+  if (argc == 6 && std::string(argv[1]) == "install") {
+    Paths paths = ResolvePaths(fs::path(argv[2]) / "wwe2k14-launcher");
+    std::vector<uint32_t> ids;
+    std::stringstream in(argv[5]);
+    std::string item;
+    while (std::getline(in, item, ',')) ids.push_back(std::stoul(item));
+    CancelFlag cancel{false};
+    WWE13ArenaImportSummary summary;
+    const Result r = RunWWE13ArenaImport(paths, argv[3], argv[4], ids, fs::path(argv[2]) / "wwe2k14-bink-convert", {}, cancel, &summary);
+    std::cout << "arena import: " << (r.ok ? "OK" : "FAILED: " + r.error) << "\n";
+    for (const auto& l : summary.lines) std::cout << "  " << l << "\n";
+    return r.ok ? 0 : 1;
+  }
   if (argc < 5) { std::cerr << "usage: wwe13_arena_probe <2K14 dir> <WWE13 dir> <out dir> <src:id:tag:picture:NAME>...\n"; return 2; }
   const fs::path game = argv[1], source = argv[2], out = argv[3];
   std::vector<WWE13ArenaPort> ports;

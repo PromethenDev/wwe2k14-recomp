@@ -1,4 +1,5 @@
 #include "wwe13_pipeline.h"
+#include "wwe13_shared.h"
 #include "havok_convert.h"
 #include "grid_faces.h"
 #include "internal/util.h"
@@ -1490,6 +1491,13 @@ bool BuildWinningPac(const WWE13ImportPaths& paths,
   for (const WWE13ImportPort& port : ports) {
     fs::path source_root;
     if (!SourceRoot(paths, port, &source_root, error)) return false;
+    // #142 review: the '13 victory counts only when BOTH halves (EVP and EVZ) exist; never file one half alone.
+    bool own13_complete = port.win == "13";
+    for (const std::string group : {"EVP", "EVZ"}) {
+      Bytes probe;
+      if (own13_complete)
+        own13_complete = FindEntry(WinningFiles(source_root), cache, group, "6" + Id(port.source_id, 3), &probe, nullptr);
+    }
     for (const std::string group : {"EVP", "EVZ"}) {
       Bytes stock;
       if (port.source_id == port.target_id &&
@@ -1502,10 +1510,11 @@ bool BuildWinningPac(const WWE13ImportPaths& paths,
 
       Bytes source13;
       bool has_source13 = false;
-      if (port.win == "13")
+      if (own13_complete)
         has_source13 = FindEntry(WinningFiles(source_root), cache, group,
                                  "6" + Id(port.source_id, 3), &source13, error);
-      if (has_source13) {
+      const WWE13VictorySource victory = WWE13PickVictory(port.win, has_source13);
+      if (victory == WWE13VictorySource::Own13) {
         const std::string target_key = "6" + std::to_string(port.target_id);
         if (port.source_id != port.target_id && group == "EVP") {
           Bytes converted;
@@ -1515,17 +1524,18 @@ bool BuildWinningPac(const WWE13ImportPaths& paths,
         }
         entries[group][target_key] = std::move(source13);
         reference_entries[group].insert(target_key);
+      } else if (victory == WWE13VictorySource::None) {
+        // #142 (Fable 11-26): the game keys the victory on 6000 + wrestler id (sub_827C5368) and plays a generic victory
+        // when there is no entry. 39 of the 106 '13 wrestlers have no '13 victory; filing the body donor's here made them
+        // celebrate as the donor, mostly Brodus Clay (319) or AJ Lee (298). No entry: the game's own generic victory.
+        continue;
       } else {
         Bytes donor;
-        if (port.win == "13" && group == "EVP") {
-          // The reference tool falls back to the donor only after a missing source family.
-        }
         if (FindEntry(WinningFiles(paths.wwe14_root), cache, group,
                       "6" + std::to_string(port.donor_id), &donor, error)) {
           const std::string donor_key = "6" + std::to_string(port.target_id);
-          // #142 (11-15): the donor's EVP carries its own number 6000+donor at expanded +32; filed under the target's key
-          // unchanged, the victory lookup misses and the game plays its per-gender default (Brodus Clay / AJ Lee). The
-          // WWE 2K15 path retargets the same word (wwe15_pipeline.cpp WWE13SharedRetargetEvp); do the same here.
+          // Recipe win=donor only: the donor's EVP carries its own number 6000+donor at expanded +32, retargeted to the
+          // target (as the WWE 2K15 path does, WWE13SharedRetargetEvp).
           if (group == "EVP" && port.donor_id != port.target_id) {
             Bytes retargeted;
             if (!RetargetEvp(donor, 6000 + port.target_id, 6000 + port.donor_id, false, &retargeted, error)) return false;

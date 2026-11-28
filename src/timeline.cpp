@@ -10,6 +10,7 @@
 // A normal write racing the crash write can mix the two texts; the crash write normally finishes last.
 #include "timeline.h"
 
+#include "crash_stack.h"
 #include "hitch_catcher.h"
 #include "timeline_core.h"
 
@@ -18,6 +19,7 @@
 #include <cerrno>
 #include <chrono>
 #include <condition_variable>
+#include <csignal>
 #include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
@@ -135,16 +137,50 @@ void Write() {
   WriteWhole(g_write_text, length);
 }
 
+#if defined(_WIN32)
+// CRASHBT: the call stack and thread of the crash, as notes under the CRASH line. Lock-free, allocation-free.
+__declspec(noinline) void CrashStackNotes(const CONTEXT& at) {
+  constexpr size_t kFrames = 48;
+  uintptr_t frames[kFrames];
+  const size_t n = crash::Walk(at, frames, kFrames);
+  char text[kTextBytes - 8];  // the ring cuts a longer note
+  size_t pos = 0;
+  text[0] = '\0';
+  AppendText(text, sizeof(text), &pos, "thread 0x");
+  AppendHex(text, sizeof(text), &pos, GetCurrentThreadId());
+  g_ring.Add(NowMs(), "CRASH", text);
+  for (size_t i = 0; i < n;) {
+    i += crash::FormatFrames(frames + i, n - i, g_exe_base, g_exe_end, text, sizeof(text));
+    g_ring.Add(NowMs(), "CRASH", text);
+  }
+}
+#endif
+
 // Lock-free, allocation-free: runs in the crash handler.
-void CrashWrite(const char* summary) {
-  if (!g_crash_ready.load(std::memory_order_acquire)) return;
-  g_ring.Add(NowMs(), "CRASH", summary);
+void CrashRewrite() {
   const size_t count = g_ring.Snapshot(g_crash_entries, kNoteSlots);
   const size_t length = FormatTimeline(g_header, g_crash_entries, count, g_crash_text, sizeof(g_crash_text));
   WriteWhole(g_crash_text, length);
 }
 
+void CrashWrite(const char* summary) {
+  if (!g_crash_ready.load(std::memory_order_acquire)) return;
+  g_ring.Add(NowMs(), "CRASH", summary);
+  CrashRewrite();
+}
+
 #if defined(_WIN32)
+// A corrupt stack may fault inside the walk: contain it, so the filters chained after ours still run.
+void GuardedStackNotes(const CONTEXT& at) {
+  __try {
+    CrashStackNotes(at);
+  } __except (EXCEPTION_EXECUTE_HANDLER) {
+  }
+  CrashRewrite();
+}
+
+std::atomic_flag g_crash_written = ATOMIC_FLAG_INIT;  // one report per process
+
 LONG WINAPI UnhandledFilter(EXCEPTION_POINTERS* ep) {
   // Guard against a filter chain loop (another filter installed after ours that chains back to us).
   static std::atomic<int> depth{0};
@@ -152,8 +188,7 @@ LONG WINAPI UnhandledFilter(EXCEPTION_POINTERS* ep) {
     depth.fetch_sub(1);
     return EXCEPTION_CONTINUE_SEARCH;
   }
-  static std::atomic_flag written = ATOMIC_FLAG_INIT;
-  if (ep && ep->ExceptionRecord && !written.test_and_set()) {
+  if (ep && ep->ExceptionRecord && !g_crash_written.test_and_set()) {
     const EXCEPTION_RECORD* r = ep->ExceptionRecord;
     const uintptr_t at = reinterpret_cast<uintptr_t>(r->ExceptionAddress);
     char summary[96];
@@ -172,7 +207,10 @@ LONG WINAPI UnhandledFilter(EXCEPTION_POINTERS* ep) {
       AppendText(summary, sizeof(summary), &pos, " address 0x");
       AppendHex(summary, sizeof(summary), &pos, r->ExceptionInformation[1]);
     }
-    CrashWrite(summary);
+    CrashWrite(summary);  // first without the stack: the walk below may fault on a broken stack
+    if (ep->ContextRecord && g_crash_ready.load(std::memory_order_acquire)) {
+      GuardedStackNotes(*ep->ContextRecord);
+    }
   }
   const LPTOP_LEVEL_EXCEPTION_FILTER previous = g_previous_filter.load();
   const LONG result = previous ? previous(ep) : EXCEPTION_CONTINUE_SEARCH;
@@ -186,6 +224,38 @@ void InstallCrashFilter() {
   const LPTOP_LEVEL_EXCEPTION_FILTER previous = SetUnhandledExceptionFilter(&UnhandledFilter);
   if (previous != &UnhandledFilter) g_previous_filter.store(previous);
 }
+
+#ifndef WWE2K14_HAS_NR  // the old renderer has its own (src/native/d3d/capture.cpp, GitHub #174 #177 #179)
+// abort(), an uncaught C++ exception, a CRT invalid parameter and a pure virtual call end in __fastfail (0xC0000409), which
+// skips the filter above: without these the report ends with no reason at all.
+void FatalNote(const char* what) {
+  if (g_crash_written.test_and_set()) return;
+  CrashWrite(what);
+  if (!g_crash_ready.load(std::memory_order_acquire)) return;
+  CONTEXT here;
+  RtlCaptureContext(&here);
+  GuardedStackNotes(here);
+}
+void AbortSignal(int) {
+  FatalNote("abort() or an uncaught C++ exception");
+  std::signal(SIGABRT, SIG_DFL);
+}
+void InvalidParameter(const wchar_t*, const wchar_t*, const wchar_t*, unsigned int, uintptr_t) {
+  FatalNote("CRT invalid parameter");
+  std::abort();
+}
+void PureCall() {
+  FatalNote("pure virtual call");
+  std::abort();
+}
+void InstallFatalHandlers() {
+  std::signal(SIGABRT, &AbortSignal);
+  _set_invalid_parameter_handler(&InvalidParameter);
+  _set_purecall_handler(&PureCall);
+}
+#else
+void InstallFatalHandlers() {}
+#endif
 #else
 void OnCrash(const char* summary) {
   const int saved_errno = errno;
@@ -454,6 +524,7 @@ void Start(const char* directory, const char* settings_file) {
     observers::SetInputObserver(&OnInput);
 #if defined(_WIN32)
     InstallCrashFilter();
+    InstallFatalHandlers();
 #else
     observers::SetCrashObserver(&OnCrash);
 #endif

@@ -488,6 +488,35 @@ void TestWholePCSearch() {
 
 }  // namespace
 
+// #195: a move slot that nearly every playable 2K14 row fills must not be left empty by the plan (softlock).
+void TestEmptySlotFill() {
+  auto row = [](uint16_t base) {
+    WWE15Bytes r(1276, 0);
+    for (size_t s = 3; s < 262; ++s) { r[4 + 2 * s] = uint8_t(base + s); r[5 + 2 * s] = uint8_t((base + s) >> 8); }
+    r[576] = 100;  // playable
+    return r;
+  };
+  WWE15MoveFacts facts;
+  for (uint16_t b : {1000, 3000, 5000}) AddWWE15PlayableRow(row(b), &facts);
+  WWE15Bytes template_row = row(7000);
+  template_row[576] = 255;  // not playable: not counted
+  AddWWE15PlayableRow(template_row, &facts);
+  Check(facts.playable_rows14 == 3 && facts.filled14.size() == 262 && facts.filled14[10] == 3, "playable row counts");
+  WWE15Bytes donor = row(1000), source(1276, 0);  // the 2K15 row is empty: every slot a 0
+  WWE15MoveRules rules;
+  WWE15MovePlan plan;
+  std::string error;
+  Check(PlanWWE15Moves(400, source, donor, facts, rules, &plan, &error), "plan with empty slots: " + error);
+  Check(plan.slots[10] == 1010 && plan.slots[200] == 1200, "an empty common slot takes the donor's move");
+  Check(plan.slots[0] == 0 && plan.slots[2] == 0, "template-mark slots 0-2 stay empty");
+  // A slot most playable rows leave empty stays empty.
+  WWE15MoveFacts sparse = facts;
+  sparse.filled14[10] = 1;
+  WWE15MovePlan sparse_plan;
+  Check(PlanWWE15Moves(400, source, donor, sparse, rules, &sparse_plan, &error) && sparse_plan.slots[10] == 0,
+        "a slot most playable rows leave empty stays empty");
+}
+
 int main() {
   try {
     Check(CountWWE15OfferRoom({32, 18}, 32) == 14, "existing two-catalog offer budget changed");
@@ -506,6 +535,7 @@ int main() {
     TestPortrait();
     TestImportGuards();
     TestWholePCSearch();
+    TestEmptySlotFill();
   } catch (const std::exception& ex) {
     std::cerr << "FAIL: " << ex.what() << "\n";
     return 1;

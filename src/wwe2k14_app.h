@@ -6,6 +6,7 @@
 
 #pragma once
 
+#include <cstdio>
 #include <cstdlib>
 #include <filesystem>
 #include <string>
@@ -39,6 +40,7 @@ void Apply();  // src/uwp_env.cpp (card C3)
 #include "shader_cache_seed.h"
 #ifdef WWE2K14_W13R
 #include "native/w13r/src/native/w13r_bridge.h"  // decision 0008: WWE '13 v1.6 renderer build
+namespace bd { [[noreturn]] void TerminateProcessNow(int exit_code); }  // reblue/core/threading.h (EXITCRASH)
 #endif
 #include "timeline.h"
 
@@ -506,6 +508,18 @@ class Wwe2k14App : public rex::ReXApp {
 #endif
   }
 
+#if defined(WWE2K14_W13R) && defined(_WIN32)
+  // EXITCRASH: the player closed the window and the app, guest threads and logs are down. Returning would run the
+  // renderer's global destructors after its device is gone (0xC0000005 in ~VulkanGraphicsPipeline / D3D12MA Free).
+  // ReXApp::OnDestroy has already run here (InvokeOnDestroy comes before the app is deleted).
+  ~Wwe2k14App() override {
+    if (!timeline_close_listener_.closed) return;  // failed start: keep the normal exit code
+    rex::FlushLogging();
+    std::fflush(nullptr);
+    bd::TerminateProcessNow(0);
+  }
+#endif
+
  private:
   bool fullscreen_bind_registered_ = false;
   // Card LOG1: the SDK hard-exits 3 s after the window closes and OnShutdown may never run, so the timeline gets its
@@ -514,7 +528,9 @@ class Wwe2k14App : public rex::ReXApp {
     void OnClosing(rex::ui::UIEvent&) override {
       wwe2k14::timeline::Note("event", "window closed");
       wwe2k14::timeline::Flush();
+      closed = true;
     }
+    bool closed = false;
   } timeline_close_listener_;
 #if defined(WWE2K14_HAS_NR) || defined(WWE2K14_W13R)  // overlay UI: settings menu, FPS counter (w13r: decision 0008)
   // Game frames per second (Swap calls, every 0.5 s) and the longest frame in that interval, top-left.
